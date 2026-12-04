@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const express = require('express');
+const { rateLimit } = require('express-rate-limit');
 const { normalizedID } = require('./parsing');
 const { CoverUnavailableError } = require('./printerCover');
 const { renderCover, parseRenderOptions, InvalidRenderOptions } = require('./coverRender');
@@ -59,6 +60,12 @@ function handleAsync(route, handler) {
 
 function createServer({ tokenStore, deviceTokenStore, activityTokenStore, unifiedPushStore = null, authSecret, coverService = null, archiveCoverService = null, alertForwarder = null, coverApiKey = null }) {
   const app = express();
+  const unifiedPushRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
   // Bambuddy's webhook carries the alert's photo as base64 in its body, far past express.json()'s
   // 100 KB default; that route parses its own body with a higher limit.
   const alertWebhookPath = '/bambuddy/alerts';
@@ -261,7 +268,7 @@ function createServer({ tokenStore, deviceTokenStore, activityTokenStore, unifie
 
   // Android / UnifiedPush endpoint registration, keyed by deviceKey so Android clients receive
   // real-time alerts and live print progress updates without APNs or Play Services.
-  app.post('/unifiedpush/register', requireAuth(authSecret), handleAsync('/unifiedpush/register', async (req, res) => {
+  app.post('/unifiedpush/register', unifiedPushRateLimiter, requireAuth(authSecret), handleAsync('/unifiedpush/register', async (req, res) => {
     if (!unifiedPushStore) return res.status(503).json({ error: 'UnifiedPush is not set up on this relay' });
     const { deviceKey, endpoint, p256dh = null, auth = null } = req.body || {};
     if (typeof deviceKey !== 'string' || deviceKey.trim().length === 0 || deviceKey.length > 256) {
@@ -286,7 +293,7 @@ function createServer({ tokenStore, deviceTokenStore, activityTokenStore, unifie
     res.status(200).json({ ok: true });
   }));
 
-  app.delete('/unifiedpush/register', requireAuth(authSecret), handleAsync('/unifiedpush/register', async (req, res) => {
+  app.delete('/unifiedpush/register', unifiedPushRateLimiter, requireAuth(authSecret), handleAsync('/unifiedpush/register', async (req, res) => {
     if (!unifiedPushStore) return res.status(503).json({ error: 'UnifiedPush is not set up on this relay' });
     const { deviceKey } = req.body || {};
     if (typeof deviceKey !== 'string' || deviceKey.trim().length === 0) {
