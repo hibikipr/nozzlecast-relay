@@ -67,6 +67,8 @@ Single Node.js service (`nozzlecast-relay`), one process:
 | `apnsAuth.js` | ES256 JWT construction/caching for APNs auth (per environment). |
 | `apnsClient.js` | Raw HTTP/2 POST to APNs, `shouldRemoveToken`/`ok` result shape. |
 | `payload.js` | Builds the three APNs payload shapes (push-to-start, activity update/end, background wake). |
+| `unifiedPushStore.js` | JSON-file-backed store of registered UnifiedPush endpoints keyed by `deviceKey` (`unifiedpush-devices.json`). |
+| `unifiedPushClient.js` | HTTP POST client and JSON payload builders (`alert`, `print_update`, `print_end`) for Android UnifiedPush distributors. |
 
 ## Token stores
 
@@ -76,6 +78,8 @@ Three separate JSON files under `/data` (mounted volume, survives restarts/redep
   environment, registeredAt }`.
 - **`device-tokens.json`** — plain APNs device tokens, same shape, used for the background-wake
   push.
+- **`unifiedpush-devices.json`** — Android UnifiedPush registrations, keyed by `deviceKey`:
+  `{ deviceKey, endpoint, p256dh, auth, registeredAt, updatedAt }`. Also works when APNs keys are absent.
 - **`activity-tokens.json`** — one entry per printer, each holding a **list** of per-activity
   ActivityKit push tokens: one per device currently showing that print's Live Activity, plus the
   print's `startedAt`/`printerName` and its cached `coverImage`. The former come from the poller's
@@ -112,6 +116,7 @@ drops an update — it just guarantees they land one at a time.
   visible at all, which it was not while registrations silently replaced each other. No `DELETE /register-activity` — a stale token is superseded by the next print's
   registration, or cleared automatically on a dead-token APNs response.
 - `GET /healthz` — unauthenticated, for the Docker healthcheck.
+- `POST /unifiedpush/register` / `DELETE /unifiedpush/register` — bearer-token protected (`RELAY_AUTH_SECRET`). Upserts/removes Android UnifiedPush endpoints keyed by `deviceKey` in `unifiedpush-devices.json`. Without Apple push keys (`APNS_*`), UnifiedPush devices still receive real-time alerts (`alertForwarder.js`) and print transitions/updates (`bambuddyPoller.js`).
 
 ## Trigger source
 

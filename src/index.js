@@ -19,6 +19,12 @@ const { BambuddyPoller } = require('./bambuddyPoller');
 const { PAUSE } = require('./printerStateClassifier');
 const { WakeRetryPolicy } = require('./wakeRetryPolicy');
 const { openPrintChannels, broadcastToChannels, deleteChannels, deleteOrphanChannels } = require('./liveActivityChannels');
+const { UnifiedPushStore } = require('./unifiedPushStore');
+const {
+  UnifiedPushClient,
+  buildUnifiedPushPrintUpdatePayload,
+  buildUnifiedPushPrintEndPayload,
+} = require('./unifiedPushClient');
 
 // Full push payloads are logged verbatim for debugging (e.g. checking attributes-type against
 // the app's actual Swift struct byte-for-byte -- APNs doesn't validate that field, so a mismatch
@@ -60,6 +66,10 @@ async function main() {
 
   const activityTokenStore = new ActivityTokenStore(path.join(config.dataDir, 'activity-tokens.json'));
   await activityTokenStore.load();
+
+  const unifiedPushStore = new UnifiedPushStore(path.join(config.dataDir, 'unifiedpush-devices.json'));
+  await unifiedPushStore.load();
+  const unifiedPushClient = new UnifiedPushClient();
 
   const bambuddyClient = new BambuddyClient({ baseUrl: config.bambuddyUrl, apiKey: config.bambuddyApiKey });
   const printerIdCache = new PrinterIdCache({ bambuddyClient });
@@ -178,7 +188,7 @@ async function main() {
   // each environment gets its own auth provider and client, selected per-token at send time
   // rather than assuming one key covers both.
   if (!config.apnsEnabled) {
-    console.log('No Apple push keys: alerts are served by polling (GET /alerts); Live Activities are off.');
+    console.log('No Apple push keys: APNs/Live Activities are off; alerts & print updates still push to registered UnifiedPush devices and GET /alerts.');
   }
   const apnsClients = config.apnsEnabled ? {
     sandbox: new ApnsClient({
@@ -470,6 +480,80 @@ async function main() {
     }
   };
 
+  const activeUnifiedPushPrinters = new Set();
+  const unifiedPushJobNames = new Map();
+
+  const postUnifiedPushToAll = async ({ payload, urgency = 'normal', logLabel }) => {
+    const entries = unifiedPushStore.list();
+    if (entries.length === 0) return;
+    for (const entry of entries) {
+      try {
+        const result = await unifiedPushClient.send({
+          endpoint: entry.endpoint,
+          payload,
+          ttlSeconds: 300,
+          urgency,
+        });
+        if (result.shouldRemoveEndpoint) {
+          await unifiedPushStore.remove(entry.deviceKey);
+          console.log(`Removed dead UnifiedPush endpoint (status ${result.status}) for device "${entry.deviceKey}"`);
+        } else if (!result.ok) {
+          console.error(`UnifiedPush ${logLabel} failed (status ${result.status}) for device "${entry.deviceKey}": ${result.body}`);
+        }
+      } catch (error) {
+        console.error(`UnifiedPush ${logLabel} threw for device "${entry.deviceKey}":`, error);
+      }
+    }
+  };
+
+  const sendUnifiedPushPrintUpdate = async ({
+    printerID, bambuddyPrinterId = null, name, stateLabel, prefetchedStatus = null,
+    issueSeverity = null, issueCount = null, urgency = 'normal',
+  }) => {
+    if (unifiedPushStore.list().length === 0) return;
+    activeUnifiedPushPrinters.add(printerID);
+    const enrichment = prefetchedStatus ? enrichmentFromStatus(prefetchedStatus) : null;
+    const jobName = enrichment?.jobName ?? unifiedPushJobNames.get(printerID) ?? null;
+    if (jobName) unifiedPushJobNames.set(printerID, jobName);
+    const printerId = bambuddyPrinterId != null ? `bb-${bambuddyPrinterId}` : printerID;
+    const progressFraction = enrichment?.progress ?? 0;
+    const remainingMinutes = prefetchedStatus && typeof prefetchedStatus.remaining_time === 'number'
+      && isRemainingTimeTrustworthy(prefetchedStatus.remaining_time, progressFraction)
+      ? prefetchedStatus.remaining_time
+      : null;
+    const payload = buildUnifiedPushPrintUpdatePayload({
+      printerId,
+      printerName: name,
+      stateLabel,
+      jobName,
+      progressFraction,
+      currentLayer: enrichment?.currentLayer ?? null,
+      totalLayers: enrichment?.totalLayers ?? null,
+      remainingMinutes,
+      hmsCount: issueCount ?? 0,
+      hmsSeverity: issueSeverity ?? null,
+      coverAvailable: Boolean(activityTokenStore.get(printerID)?.coverImage || jobName),
+    });
+    await postUnifiedPushToAll({ payload, urgency, logLabel: `print update for "${name}"` });
+  };
+
+  const sendUnifiedPushPrintEnd = async ({
+    printerID, bambuddyPrinterId = null, name, stateLabel, prefetchedStatus = null,
+  }) => {
+    const jobName = prefetchedStatus?.subtask_name ?? unifiedPushJobNames.get(printerID) ?? null;
+    activeUnifiedPushPrinters.delete(printerID);
+    unifiedPushJobNames.delete(printerID);
+    if (unifiedPushStore.list().length === 0) return;
+    const printerId = bambuddyPrinterId != null ? `bb-${bambuddyPrinterId}` : printerID;
+    const payload = buildUnifiedPushPrintEndPayload({
+      printerId,
+      printerName: name,
+      stateLabel,
+      jobName,
+    });
+    await postUnifiedPushToAll({ payload, urgency: 'high', logLabel: `print end for "${name}"` });
+  };
+
   // Polls Bambuddy's own API directly for start/pause/resume/finish/failed state transitions,
   // plus a periodic correction push (fresh estimatedEndAt etc.) on a fixed interval -- see
   // bambuddyPoller.js and
@@ -479,40 +563,60 @@ async function main() {
   // version, which was confirmed live to be a false-positive source (see the design doc's "HMS
   // error -> Error update: disabled after a real false positive" section) and has since been
   // superseded by this badge instead of just staying disabled.
-  // Without Apple push keys there are no Live Activities: every callback that pushes one is a
-  // no-op, and the poller runs only for onObserved (print-history covers).
-  const withPush = (callback) => (config.apnsEnabled ? callback : async () => {});
+  // Without Apple push keys Live Activities are skipped, while UnifiedPush still delivers alerts
+  // and print updates to registered Android devices.
   const poller = new BambuddyPoller({
         bambuddyClient,
         intervalMs: config.bambuddyPollIntervalMs,
         correctionIntervalMs: config.liveActivityCorrectionIntervalMs,
-        onStart: withPush(async ({ printerID, name, status, issueSeverity, issueCount, bambuddyPrinterId }) => {
-          // Reset the previous print's retry state before anything here can throw (a failed
-          // activity-tokens.json write, say) -- otherwise a print whose onStart failed would
-          // inherit the last print's used-up retry cap and never get a wake retry at all. The
-          // real expected-device count replaces the unknown one once push-to-start has gone out.
-          wakeRetries.startPrint(printerID, null);
-          // The previous print's channels: its activity is over, so they're deleted once this
-          // print's push-to-start is out (not before -- a slow delete mustn't delay the start).
-          const previousChannels = activityTokenStore.get(printerID)?.channels ?? [];
-          await activityTokenStore.startPrint({ printerID, printerName: name, startedAt: new Date().toISOString() });
-          let channels = [];
-          if (config.liveActivityChannels) {
-            const environments = [...new Set(tokenStore.list().map((entry) => entry.environment))];
-            channels = await openPrintChannels({ apnsClients, environments, name });
-            if (channels.length > 0) await activityTokenStore.setChannels(printerID, channels);
+        onStart: async ({ printerID, name, status, issueSeverity, issueCount, bambuddyPrinterId }) => {
+          if (config.apnsEnabled) {
+            // Reset the previous print's retry state before anything here can throw (a failed
+            // activity-tokens.json write, say) -- otherwise a print whose onStart failed would
+            // inherit the last print's used-up retry cap and never get a wake retry at all. The
+            // real expected-device count replaces the unknown one once push-to-start has gone out.
+            wakeRetries.startPrint(printerID, null);
+            // The previous print's channels: its activity is over, so they're deleted once this
+            // print's push-to-start is out (not before -- a slow delete mustn't delay the start).
+            const previousChannels = activityTokenStore.get(printerID)?.channels ?? [];
+            await activityTokenStore.startPrint({ printerID, printerName: name, startedAt: new Date().toISOString() });
+            let channels = [];
+            if (config.liveActivityChannels) {
+              const environments = [...new Set(tokenStore.list().map((entry) => entry.environment))];
+              channels = await openPrintChannels({ apnsClients, environments, name });
+              if (channels.length > 0) await activityTokenStore.setChannels(printerID, channels);
+            }
+            const { acceptedDevices, tokenDevices } = await sendPushToStart({ printerID, name, prefetchedStatus: status, issueSeverity, issueCount, bambuddyPrinterId, channels });
+            wakeRetries.startPrint(printerID, tokenDevices);
+            console.log(`Push-to-start accepted for ${acceptedDevices} device(s) for printer "${name}" (${acceptedDevices - tokenDevices} on a broadcast channel) -- waiting for ${tokenDevices} activity token(s)`);
+            await deleteChannels({ apnsClients, channels: previousChannels });
           }
-          const { acceptedDevices, tokenDevices } = await sendPushToStart({ printerID, name, prefetchedStatus: status, issueSeverity, issueCount, bambuddyPrinterId, channels });
-          wakeRetries.startPrint(printerID, tokenDevices);
-          console.log(`Push-to-start accepted for ${acceptedDevices} device(s) for printer "${name}" (${acceptedDevices - tokenDevices} on a broadcast channel) -- waiting for ${tokenDevices} activity token(s)`);
-          await deleteChannels({ apnsClients, channels: previousChannels });
-        }),
-        onPause: withPush(async ({ printerID, name, status, issueSeverity, issueCount, bambuddyPrinterId }) =>
-          sendActivityUpdate({ event: 'update', stateLabel: 'Paused', printerID, name, prefetchedStatus: status, issueSeverity, issueCount, bambuddyPrinterId })),
-        onResume: withPush(async ({ printerID, name, status, issueSeverity, issueCount, bambuddyPrinterId }) =>
-          sendActivityUpdate({ event: 'update', stateLabel: 'Printing', printerID, name, prefetchedStatus: status, issueSeverity, issueCount, bambuddyPrinterId })),
-        onFinish: withPush(async ({ printerID, name, status, priorProgress, issueSeverity, issueCount, bambuddyPrinterId }) =>
-          sendActivityUpdate({ event: 'end', stateLabel: 'Complete', printerID, name, prefetchedStatus: status, priorProgress, issueSeverity, issueCount, bambuddyPrinterId })),
+          await sendUnifiedPushPrintUpdate({
+            printerID, bambuddyPrinterId, name, stateLabel: 'Printing', prefetchedStatus: status, issueSeverity, issueCount, urgency: 'high',
+          });
+        },
+        onPause: async ({ printerID, name, status, issueSeverity, issueCount, bambuddyPrinterId }) => {
+          if (config.apnsEnabled) {
+            await sendActivityUpdate({ event: 'update', stateLabel: 'Paused', printerID, name, prefetchedStatus: status, issueSeverity, issueCount, bambuddyPrinterId });
+          }
+          await sendUnifiedPushPrintUpdate({
+            printerID, bambuddyPrinterId, name, stateLabel: 'Paused', prefetchedStatus: status, issueSeverity, issueCount,
+          });
+        },
+        onResume: async ({ printerID, name, status, issueSeverity, issueCount, bambuddyPrinterId }) => {
+          if (config.apnsEnabled) {
+            await sendActivityUpdate({ event: 'update', stateLabel: 'Printing', printerID, name, prefetchedStatus: status, issueSeverity, issueCount, bambuddyPrinterId });
+          }
+          await sendUnifiedPushPrintUpdate({
+            printerID, bambuddyPrinterId, name, stateLabel: 'Printing', prefetchedStatus: status, issueSeverity, issueCount,
+          });
+        },
+        onFinish: async ({ printerID, name, status, priorProgress, issueSeverity, issueCount, bambuddyPrinterId }) => {
+          if (config.apnsEnabled) {
+            await sendActivityUpdate({ event: 'end', stateLabel: 'Complete', printerID, name, prefetchedStatus: status, priorProgress, issueSeverity, issueCount, bambuddyPrinterId });
+          }
+          await sendUnifiedPushPrintEnd({ printerID, bambuddyPrinterId, name, stateLabel: 'Complete', prefetchedStatus: status });
+        },
         // Bambuddy's own frontend (PrintersPage.tsx's classifyPrinterStatus) treats a bare
         // FAILED gcode_state with no HMS error attached as equivalent to FINISH for GROUPING
         // purposes (badge/dot color) -- including user-cancellations, which report as FAILED
@@ -524,36 +628,48 @@ async function main() {
         // succeeded -- for the common case (no real issue attached, i.e. a plain user stop or an
         // HMS-free failure); "Failed" is kept for when priorIssueSeverity shows a real qualifying
         // issue actually was confirmed active going into this transition.
-        onFailed: withPush(async ({ printerID, name, status, priorIssueSeverity, priorProgress, issueSeverity, issueCount, bambuddyPrinterId }) =>
-          sendActivityUpdate({
-            event: 'end',
-            stateLabel: priorIssueSeverity !== null ? 'Failed' : 'Stopped',
-            printerID,
-            name,
-            prefetchedStatus: status,
-            priorProgress,
-            issueSeverity,
-            issueCount,
-            bambuddyPrinterId,
-          })),
+        onFailed: async ({ printerID, name, status, priorIssueSeverity, priorProgress, issueSeverity, issueCount, bambuddyPrinterId }) => {
+          const stateLabel = priorIssueSeverity !== null ? 'Failed' : 'Stopped';
+          if (config.apnsEnabled) {
+            await sendActivityUpdate({
+              event: 'end',
+              stateLabel,
+              printerID,
+              name,
+              prefetchedStatus: status,
+              priorProgress,
+              issueSeverity,
+              issueCount,
+              bambuddyPrinterId,
+            });
+          }
+          await sendUnifiedPushPrintEnd({ printerID, bambuddyPrinterId, name, stateLabel, prefetchedStatus: status });
+        },
         // Routine corrections go out at apns-priority 5. Every Live Activity push was priority 10,
         // and at this deploy's ~30s correction cadence that is hundreds of high-priority pushes
         // per device per print against liveactivitiesd's private on-device budget (see
         // ARCHITECTURE.md) -- the budget whose exhaustion silently drops pushes APNs accepted,
         // i.e. a Live Activity frozen mid-print. Apple's guidance is to use priority 5 for updates
         // that aren't time-sensitive; start/pause/resume/end keep 10 so they land immediately.
-        onCorrection: withPush(async ({ printerID, name, status, issueSeverity, issueCount, bambuddyPrinterId }) =>
-          sendActivityUpdate({
-            event: 'update',
-            stateLabel: status.state === PAUSE ? 'Paused' : 'Printing',
-            printerID,
-            name,
-            prefetchedStatus: status,
-            issueSeverity,
-            issueCount,
-            bambuddyPrinterId,
-            priority: 5,
-          })),
+        onCorrection: async ({ printerID, name, status, issueSeverity, issueCount, bambuddyPrinterId }) => {
+          const stateLabel = status.state === PAUSE ? 'Paused' : 'Printing';
+          if (config.apnsEnabled) {
+            await sendActivityUpdate({
+              event: 'update',
+              stateLabel,
+              printerID,
+              name,
+              prefetchedStatus: status,
+              issueSeverity,
+              issueCount,
+              bambuddyPrinterId,
+              priority: 5,
+            });
+          }
+          await sendUnifiedPushPrintUpdate({
+            printerID, bambuddyPrinterId, name, stateLabel, prefetchedStatus: status, issueSeverity, issueCount, urgency: 'low',
+          });
+        },
         // A print whose push-to-start went out without its cover (an HTTPS-dispatched job's 3MF still
         // downloading, say) gets it pushed as soon as the cover service can read it, rather than
         // with the next correction minutes later. Inside a failed lookup's backoff this costs
@@ -567,7 +683,8 @@ async function main() {
               if (!(error instanceof CoverUnavailableError)) console.error(`Saving the cover of printer "${printer.name}"'s print failed:`, error);
             });
         },
-        needsEarlyCorrection: withPush(async ({ printerID, status, printer }) => {
+        needsEarlyCorrection: async ({ printerID, status, printer }) => {
+          if (!config.apnsEnabled) return false;
           const tracked = activityTokenStore.get(printerID);
           if (!tracked || tracked.coverImage || (tracked.coverImageFailures ?? 0) >= MAX_COVER_IMAGE_ATTEMPTS) return false;
           // Bounded like the push's own wait: a lookup still running (a slow FTPS read) answers
@@ -577,35 +694,44 @@ async function main() {
           } catch {
             return false;
           }
-        }),
+        },
         // An active printer Bambuddy has been unable to reach for the poller's disconnect window:
         // end the activity rather than leave it frozen on its last reading. If the printer comes
         // back still printing, the poller reports a fresh start and a new activity goes out.
-        onDisconnected: withPush(async ({ printerID, name, status, priorProgress, bambuddyPrinterId }) =>
-          sendActivityUpdate({
-            event: 'end',
-            stateLabel: 'Disconnected',
-            printerID,
-            name,
-            prefetchedStatus: status,
-            priorProgress,
-            bambuddyPrinterId,
-          })),
+        onDisconnected: async ({ printerID, name, status, priorProgress, bambuddyPrinterId }) => {
+          if (config.apnsEnabled) {
+            await sendActivityUpdate({
+              event: 'end',
+              stateLabel: 'Disconnected',
+              printerID,
+              name,
+              prefetchedStatus: status,
+              priorProgress,
+              bambuddyPrinterId,
+            });
+          }
+          await sendUnifiedPushPrintEnd({ printerID, bambuddyPrinterId, name, stateLabel: 'Disconnected', prefetchedStatus: status });
+        },
         // First reading after a (re)start with the printer idle/finished: if devices are still
         // registered for its activity, the print ended while the relay was down and no end push
         // ever went out. Send it now rather than leaving the Live Activity up until iOS expires it.
-        onBaselineInactive: withPush(async ({ printerID, name, status, bambuddyPrinterId }) => {
-          if (activityTokenStore.tokensFor(printerID).length === 0 && activityTokenStore.activeChannelsFor(printerID).length === 0) return;
-          console.log(`Printer "${name}" is ${status.state} at startup with an activity still registered -- sending the end push it missed`);
-          await sendActivityUpdate({
-            event: 'end',
-            stateLabel: status.state === 'FINISH' ? 'Complete' : 'Stopped',
-            printerID,
-            name,
-            prefetchedStatus: status,
-            bambuddyPrinterId,
-          });
-        }),
+        onBaselineInactive: async ({ printerID, name, status, bambuddyPrinterId }) => {
+          const stateLabel = status.state === 'FINISH' ? 'Complete' : 'Stopped';
+          if (config.apnsEnabled && (activityTokenStore.tokensFor(printerID).length > 0 || activityTokenStore.activeChannelsFor(printerID).length > 0)) {
+            console.log(`Printer "${name}" is ${status.state} at startup with an activity still registered -- sending the end push it missed`);
+            await sendActivityUpdate({
+              event: 'end',
+              stateLabel,
+              printerID,
+              name,
+              prefetchedStatus: status,
+              bambuddyPrinterId,
+            });
+          }
+          if (activeUnifiedPushPrinters.has(printerID)) {
+            await sendUnifiedPushPrintEnd({ printerID, bambuddyPrinterId, name, stateLabel, prefetchedStatus: status });
+          }
+        },
   });
   // Channels APNs still holds that no tracked print references (a failed delete, a lost data
   // file). Finished before the poller starts: a print starting mid-cleanup would create a channel
@@ -628,13 +754,15 @@ async function main() {
     deviceTokenStore,
     apnsClients,
     bundleId: config.apnsBundleId,
+    unifiedPushStore,
+    unifiedPushClient,
     bambuddyClient,
   });
   await alertForwarder.load();
   alertForwarder.startCatchUp();
 
   const app = createServer({
-    tokenStore, deviceTokenStore, activityTokenStore, authSecret: config.relayAuthSecret, coverService, archiveCoverService, alertForwarder, coverApiKey: config.coverApiKey,
+    tokenStore, deviceTokenStore, activityTokenStore, unifiedPushStore, authSecret: config.relayAuthSecret, coverService, archiveCoverService, alertForwarder, coverApiKey: config.coverApiKey,
   });
   if (config.printerAccessCodes.size > 0) {
     console.log(`Covers Bambuddy can't find are read from the printer for ${config.printerAccessCodes.size} configured access code(s)`);

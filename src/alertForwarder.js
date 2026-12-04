@@ -3,6 +3,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const sharp = require('sharp');
 const { AtomicJsonFile } = require('./atomicJsonFile');
+const { buildUnifiedPushAlertPayload } = require('./unifiedPushClient');
 
 // Bambuddy's alerts, received from its Webhook notification provider and pushed to every
 // registered NozzleCast device as an ordinary APNs alert -- except the ones a device has muted,
@@ -52,6 +53,7 @@ function imageContentType(buffer) {
 class AlertForwarder {
   constructor({
     filePath, feedPath = null, photoDir = null, deviceTokenStore, apnsClients, bundleId,
+    unifiedPushStore = null, unifiedPushClient = null,
     bambuddyClient = null, now = Date.now, setTimeoutImpl = setTimeout,
   }) {
     this.file = new AtomicJsonFile(filePath);
@@ -63,6 +65,8 @@ class AlertForwarder {
     this.deviceTokenStore = deviceTokenStore;
     this.apnsClients = apnsClients;
     this.bundleId = bundleId;
+    this.unifiedPushStore = unifiedPushStore;
+    this.unifiedPushClient = unifiedPushClient;
     this.bambuddyClient = bambuddyClient;
     this.now = now;
     this.setTimeoutImpl = setTimeoutImpl;
@@ -245,35 +249,73 @@ class AlertForwarder {
   }
 
   // Pushes one alert to every registered device that hasn't muted it. Returns how many got it.
-  async forward({ title, message, event, printer, photoID = null }) {
-    if (!this.pushesEnabled()) return 0;
+  async forward({ title, message, event, printer, photoID = null, receivedAt = null }) {
+    const unifiedPushReady = Boolean(this.unifiedPushStore && this.unifiedPushClient);
+    if (!this.pushesEnabled() && !unifiedPushReady) return 0;
     const body = truncated(message, MAX_BODY_CHARS);
+    const timeSensitive = TIME_SENSITIVE_EVENTS.has(event);
     let sent = 0;
-    for (const entry of this.deviceTokenStore.list()) {
-      if (this.isMutedFor(entry.token, title, message)) continue;
-      const client = this.apnsClients[entry.environment] || this.apnsClients.production;
-      const payload = {
-        aps: {
-          alert: { title, body },
-          sound: 'default',
-          'mutable-content': 1,
-          'thread-id': 'bambuddy',
-          'interruption-level': TIME_SENSITIVE_EVENTS.has(event) ? 'time-sensitive' : 'active',
-        },
-        nozzlecast: { alertID: crypto.randomUUID(), event, printer, photoID },
-      };
-      try {
-        const result = await client.send({ token: entry.token, environment: entry.environment, payload, pushType: 'alert', topic: this.bundleId });
-        if (result.shouldRemoveToken) {
-          await this.deviceTokenStore.remove(entry.token);
-          console.log(`Removed dead device token (status ${result.status}): ${entry.token}`);
-        } else if (!result.ok) {
-          console.error(`Alert push failed (status ${result.status}) for device token ${entry.token}: ${result.body}`);
-        } else {
-          sent += 1;
+    if (this.apnsClients) {
+      for (const entry of this.deviceTokenStore.list()) {
+        if (this.isMutedFor(entry.token, title, message)) continue;
+        const client = this.apnsClients[entry.environment] || this.apnsClients.production;
+        const payload = {
+          aps: {
+            alert: { title, body },
+            sound: 'default',
+            'mutable-content': 1,
+            'thread-id': 'bambuddy',
+            'interruption-level': timeSensitive ? 'time-sensitive' : 'active',
+          },
+          nozzlecast: { alertID: crypto.randomUUID(), event, printer, photoID },
+        };
+        try {
+          const result = await client.send({ token: entry.token, environment: entry.environment, payload, pushType: 'alert', topic: this.bundleId });
+          if (result.shouldRemoveToken) {
+            await this.deviceTokenStore.remove(entry.token);
+            console.log(`Removed dead device token (status ${result.status}): ${entry.token}`);
+          } else if (!result.ok) {
+            console.error(`Alert push failed (status ${result.status}) for device token ${entry.token}: ${result.body}`);
+          } else {
+            sent += 1;
+          }
+        } catch (error) {
+          console.error(`Alert push threw for device token ${entry.token}:`, error);
         }
-      } catch (error) {
-        console.error(`Alert push threw for device token ${entry.token}:`, error);
+      }
+    }
+    if (unifiedPushReady) {
+      const alertTimestamp = receivedAt ?? new Date(this.now()).toISOString();
+      for (const entry of this.unifiedPushStore.list()) {
+        if (this.isMutedFor(entry.deviceKey, title, message)) continue;
+        const payload = buildUnifiedPushAlertPayload({
+          id: crypto.randomUUID(),
+          title,
+          body,
+          event: event ?? null,
+          printer: printer ?? null,
+          photoID,
+          timeSensitive,
+          receivedAt: alertTimestamp,
+        });
+        try {
+          const result = await this.unifiedPushClient.send({
+            endpoint: entry.endpoint,
+            payload,
+            ttlSeconds: 86400,
+            urgency: timeSensitive ? 'high' : 'normal',
+          });
+          if (result.shouldRemoveEndpoint) {
+            await this.unifiedPushStore.remove(entry.deviceKey);
+            console.log(`Removed dead UnifiedPush endpoint (status ${result.status}) for device "${entry.deviceKey}"`);
+          } else if (!result.ok) {
+            console.error(`UnifiedPush alert failed (status ${result.status}) for device "${entry.deviceKey}": ${result.body}`);
+          } else {
+            sent += 1;
+          }
+        } catch (error) {
+          console.error(`UnifiedPush alert threw for device "${entry.deviceKey}":`, error);
+        }
       }
     }
     console.log(`Bambuddy alert "${title}" (${event ?? 'no event'}) pushed to ${sent} device(s)`);

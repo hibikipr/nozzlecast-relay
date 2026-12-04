@@ -236,7 +236,12 @@ which NozzleCast can't do on its own: iOS only lets it blank a push, not drop it
   `GET /alerts/status` says `pushes: false` there.
 - **Muting:** the app sends each device's muted alerts with `PUT /muted-alerts`
   (`{ token, alerts: [{ title, body }] }`, matched exactly), kept in `DATA_DIR/alerts.json`.
-  `token` is the device's APNs token, or a generated id on a device without push.
+  `token` is the device's APNs token, or a generated `deviceKey` on Android/devices without APNs.
+- **UnifiedPush (Android):** Android installs with a UnifiedPush distributor (such as ntfy)
+  register via `POST /unifiedpush/register` (`{ deviceKey, endpoint }`, removed via
+  `DELETE /unifiedpush/register`, stored in `DATA_DIR/unifiedpush-devices.json`). The relay
+  pushes `alert`, `print_update`, and `print_end` JSON messages directly to `endpoint` —
+  including when no Apple push keys are configured.
 - **Missed alerts:** if the relay was down when Bambuddy sent an alert, Bambuddy logs that send as
   failed. The relay reads Bambuddy's notification log every 5 minutes and pushes (and keeps) those it missed,
   without their photo. It learns which provider is its own from the first alert delivered. This
