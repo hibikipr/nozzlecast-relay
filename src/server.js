@@ -3,6 +3,7 @@ const express = require('express');
 const { normalizedID } = require('./parsing');
 const { CoverUnavailableError } = require('./printerCover');
 const { renderCover, parseRenderOptions, InvalidRenderOptions } = require('./coverRender');
+const { isValidEndpoint } = require('./unifiedPushStore');
 
 // Constant-time comparison, so response timing can't be used to guess the secret byte by byte.
 // timingSafeEqual needs equal-length inputs, so both sides are zero-padded to the longer one and
@@ -55,7 +56,7 @@ function handleAsync(route, handler) {
   };
 }
 
-function createServer({ tokenStore, deviceTokenStore, activityTokenStore, authSecret, coverService = null, archiveCoverService = null, alertForwarder = null, coverApiKey = null }) {
+function createServer({ tokenStore, deviceTokenStore, activityTokenStore, unifiedPushStore = null, authSecret, coverService = null, archiveCoverService = null, alertForwarder = null, coverApiKey = null }) {
   const app = express();
   // Bambuddy's webhook carries the alert's photo as base64 in its body, far past express.json()'s
   // 100 KB default; that route parses its own body with a higher limit.
@@ -256,6 +257,35 @@ function createServer({ tokenStore, deviceTokenStore, activityTokenStore, authSe
     }
     res.status(200).json({ channels });
   });
+
+  // Android / UnifiedPush endpoint registration, keyed by deviceKey so Android clients receive
+  // real-time alerts and live print progress updates without APNs or Play Services.
+  app.post('/unifiedpush/register', requireAuth(authSecret), handleAsync('/unifiedpush/register', async (req, res) => {
+    if (!unifiedPushStore) return res.status(503).json({ error: 'UnifiedPush is not set up on this relay' });
+    const { deviceKey, endpoint, p256dh = null, auth = null } = req.body || {};
+    if (typeof deviceKey !== 'string' || deviceKey.trim().length === 0 || deviceKey.length > 256) {
+      return res.status(400).json({ error: 'invalid body: require non-empty deviceKey (<= 256 chars)' });
+    }
+    if (!isValidEndpoint(endpoint)) {
+      return res.status(400).json({ error: 'invalid body: require valid http(s) endpoint URL' });
+    }
+    if ((p256dh !== null && typeof p256dh !== 'string') || (auth !== null && typeof auth !== 'string')) {
+      return res.status(400).json({ error: 'invalid body: p256dh and auth must be strings when provided' });
+    }
+    await unifiedPushStore.upsert({ deviceKey: deviceKey.trim(), endpoint, p256dh, auth });
+    console.log(`Registered UnifiedPush endpoint for device "${deviceKey.trim()}"`);
+    res.status(200).json({ ok: true });
+  }));
+
+  app.delete('/unifiedpush/register', requireAuth(authSecret), handleAsync('/unifiedpush/register', async (req, res) => {
+    if (!unifiedPushStore) return res.status(503).json({ error: 'UnifiedPush is not set up on this relay' });
+    const { deviceKey } = req.body || {};
+    if (typeof deviceKey !== 'string' || deviceKey.trim().length === 0) {
+      return res.status(400).json({ error: 'invalid body: require deviceKey' });
+    }
+    await unifiedPushStore.remove(deviceKey.trim());
+    res.status(200).json({ ok: true });
+  }));
 
   return app;
 }

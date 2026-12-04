@@ -7,6 +7,14 @@ const path = require('node:path');
 const { createServer } = require('../src/server');
 const { TokenStore } = require('../src/tokenStore');
 const { ActivityTokenStore } = require('../src/activityTokenStore');
+const { UnifiedPushStore } = require('../src/unifiedPushStore');
+
+async function freshUnifiedPushStore() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'nozzlecast-relay-up-'));
+  const store = new UnifiedPushStore(path.join(dir, 'unifiedpush-devices.json'));
+  await store.load();
+  return store;
+}
 
 async function freshStore() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'nozzlecast-relay-test-'));
@@ -417,4 +425,48 @@ test('GET /alerts passes the device and cursor through, behind the relay secret'
   assert.equal((await auth(request(app).get('/alerts?after=-1'))).status, 400);
   assert.equal((await auth(request(app).get('/alerts?after=abc'))).status, 400);
   assert.deepEqual(calls, [['phone-1', 3], [null, null]]);
+});
+
+test('POST and DELETE /unifiedpush/register authenticate, validate, and manage endpoints', async () => {
+  const upStore = await freshUnifiedPushStore();
+  const app = createServer({
+    tokenStore: await freshStore(),
+    unifiedPushStore: upStore,
+    authSecret: 'secret123',
+  });
+  const auth = (req) => req.set('Authorization', 'Bearer secret123');
+
+  assert.equal(
+    (await request(app).post('/unifiedpush/register').send({ deviceKey: 'd1', endpoint: 'https://ntfy.sh/up' })).status,
+    401,
+  );
+  assert.equal(
+    (await auth(request(app).post('/unifiedpush/register')).send({ deviceKey: '', endpoint: 'https://ntfy.sh/up' })).status,
+    400,
+  );
+  assert.equal(
+    (await auth(request(app).post('/unifiedpush/register')).send({ deviceKey: 'd1', endpoint: 'ftp://bad/up' })).status,
+    400,
+  );
+
+  const reg = await auth(request(app).post('/unifiedpush/register')).send({
+    deviceKey: 'android-1',
+    endpoint: 'https://ntfy.sh/up-topic',
+  });
+  assert.equal(reg.status, 200);
+  assert.equal(upStore.list().length, 1);
+  assert.equal(upStore.get('android-1').endpoint, 'https://ntfy.sh/up-topic');
+
+  assert.equal((await request(app).delete('/unifiedpush/register').send({ deviceKey: 'android-1' })).status, 401);
+  assert.equal((await auth(request(app).delete('/unifiedpush/register')).send({})).status, 400);
+  const del = await auth(request(app).delete('/unifiedpush/register')).send({ deviceKey: 'android-1' });
+  assert.equal(del.status, 200);
+  assert.equal(upStore.list().length, 0);
+
+  const noUpApp = createServer({ tokenStore: await freshStore(), authSecret: 'secret123' });
+  assert.equal(
+    (await auth(request(noUpApp).post('/unifiedpush/register')).send({ deviceKey: 'd1', endpoint: 'https://ntfy.sh/up' })).status,
+    503,
+  );
+  assert.equal((await auth(request(noUpApp).delete('/unifiedpush/register')).send({ deviceKey: 'd1' })).status, 503);
 });

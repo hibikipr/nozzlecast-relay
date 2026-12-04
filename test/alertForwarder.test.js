@@ -288,3 +288,51 @@ test('with Apple push keys an alert is pushed and kept in the feed', async () =>
   assert.equal(await forwarder.receive({ title: 'Print Completed', message: 'Vic H2C' }), 1);
   assert.equal(forwarder.feedFor('phone', 0).items.length, 1);
 });
+
+test('UnifiedPush forwards alerts without APNs, respects per-device mutes, and prunes dead endpoints', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'alerts-up-'));
+  const upDevices = new Map([
+    ['android-1', { deviceKey: 'android-1', endpoint: 'https://ntfy.sh/a1' }],
+    ['android-muted', { deviceKey: 'android-muted', endpoint: 'https://ntfy.sh/muted' }],
+    ['android-dead', { deviceKey: 'android-dead', endpoint: 'https://ntfy.sh/dead' }],
+  ]);
+  const unifiedPushStore = {
+    list: () => [...upDevices.values()],
+    remove: async (key) => upDevices.delete(key),
+  };
+  const sent = [];
+  const unifiedPushClient = {
+    send: async (req) => {
+      sent.push(req);
+      if (req.endpoint.endsWith('/dead')) return { ok: false, status: 410, shouldRemoveEndpoint: true, body: 'gone' };
+      return { ok: true, status: 200, shouldRemoveEndpoint: false, body: '' };
+    },
+  };
+  const forwarder = new AlertForwarder({
+    filePath: path.join(dir, 'alerts.json'),
+    feedPath: path.join(dir, 'alert-feed.json'),
+    deviceTokenStore: fakeDevices([]),
+    apnsClients: null,
+    bundleId: null,
+    unifiedPushStore,
+    unifiedPushClient,
+    setTimeoutImpl: () => {},
+  });
+  await forwarder.load();
+  await forwarder.setMutes('android-muted', [{ title: MQTT_TITLE, body: MQTT_BODY }]);
+
+  const count = await forwarder.receive({
+    title: MQTT_TITLE,
+    message: MQTT_BODY,
+    event: 'printer_error',
+    printer: 'Sam P1S',
+  });
+  assert.equal(count, 1);
+  assert.equal(sent.length, 2); // android-muted skipped, android-dead pruned
+  assert.equal(upDevices.has('android-dead'), false);
+  assert.equal(sent[0].urgency, 'high');
+  assert.equal(sent[0].ttlSeconds, 86400);
+  assert.equal(sent[0].payload.type, 'alert');
+  assert.equal(sent[0].payload.timeSensitive, true);
+  assert.equal(sent[0].payload.printer, 'Sam P1S');
+});

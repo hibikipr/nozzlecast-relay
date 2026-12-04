@@ -1,0 +1,184 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { UnifiedPushStore, isValidEndpoint } = require('../src/unifiedPushStore');
+const {
+  UnifiedPushClient,
+  mapPrintState,
+  buildUnifiedPushAlertPayload,
+  buildUnifiedPushPrintUpdatePayload,
+  buildUnifiedPushPrintEndPayload,
+} = require('../src/unifiedPushClient');
+
+async function freshStore() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'up-store-'));
+  const filePath = path.join(dir, 'unifiedpush-devices.json');
+  const store = new UnifiedPushStore(filePath);
+  await store.load();
+  return { store, filePath, dir };
+}
+
+test('UnifiedPushStore validates http/https URLs strictly', () => {
+  assert.equal(isValidEndpoint('https://ntfy.sh/up-topic'), true);
+  assert.equal(isValidEndpoint('http://192.168.1.50:8080/up'), true);
+  assert.equal(isValidEndpoint('ftp://example.com/up'), false);
+  assert.equal(isValidEndpoint('javascript:alert(1)'), false);
+  assert.equal(isValidEndpoint('not-a-url'), false);
+  assert.equal(isValidEndpoint(''), false);
+  assert.equal(isValidEndpoint(`https://example.com/${'a'.repeat(2040)}`), false);
+});
+
+test('UnifiedPushStore loads missing, persists upserts preserving registeredAt, removes, and recovers corrupt JSON', async () => {
+  const { store, filePath } = await freshStore();
+  assert.deepEqual(store.list(), []);
+
+  await store.upsert({ deviceKey: 'dev-1', endpoint: 'https://ntfy.sh/t1' });
+  const first = store.get('dev-1');
+  assert.equal(first.endpoint, 'https://ntfy.sh/t1');
+  assert.ok(first.registeredAt);
+
+  await new Promise((r) => setTimeout(r, 10));
+  await store.upsert({ deviceKey: 'dev-1', endpoint: 'https://ntfy.sh/t2', p256dh: 'k1', auth: 'a1' });
+  const updated = store.get('dev-1');
+  assert.equal(updated.endpoint, 'https://ntfy.sh/t2');
+  assert.equal(updated.p256dh, 'k1');
+  assert.equal(updated.auth, 'a1');
+  assert.equal(updated.registeredAt, first.registeredAt);
+
+  const reloaded = new UnifiedPushStore(filePath);
+  await reloaded.load();
+  assert.equal(reloaded.list().length, 1);
+  assert.equal(reloaded.get('dev-1').endpoint, 'https://ntfy.sh/t2');
+
+  assert.equal(await reloaded.remove('missing'), false);
+  assert.equal(await reloaded.remove('dev-1'), true);
+  assert.deepEqual(reloaded.list(), []);
+
+  // Corrupt primary with no .bak recovers to an empty list cleanly
+  const corruptDir = await fs.mkdtemp(path.join(os.tmpdir(), 'up-corrupt-'));
+  const corruptPath = path.join(corruptDir, 'unifiedpush-devices.json');
+  await fs.writeFile(corruptPath, '{not valid json', 'utf8');
+  const corrupt = new UnifiedPushStore(corruptPath);
+  await corrupt.load();
+  assert.deepEqual(corrupt.list(), []);
+});
+
+test('UnifiedPushClient sends JSON payload with TTL and Urgency headers and flags 404/410 as dead', async () => {
+  const calls = [];
+  const client = new UnifiedPushClient({
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      if (url.endsWith('/ok')) return new Response('queued', { status: 202 });
+      if (url.endsWith('/gone')) return new Response('gone', { status: 410 });
+      if (url.endsWith('/missing')) return new Response('missing', { status: 404 });
+      return new Response('err', { status: 500 });
+    },
+  });
+
+  const ok = await client.send({
+    endpoint: 'https://push.example/ok',
+    payload: { type: 'alert', title: 'Hi' },
+    ttlSeconds: 86400,
+    urgency: 'high',
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.status, 202);
+  assert.equal(ok.shouldRemoveEndpoint, false);
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(calls[0].init.headers['Content-Type'], 'application/json');
+  assert.equal(calls[0].init.headers.TTL, '86400');
+  assert.equal(calls[0].init.headers.Urgency, 'high');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { type: 'alert', title: 'Hi' });
+
+  const gone = await client.send({ endpoint: 'https://push.example/gone', payload: {} });
+  assert.equal(gone.ok, false);
+  assert.equal(gone.shouldRemoveEndpoint, true);
+
+  const missing = await client.send({ endpoint: 'https://push.example/missing', payload: {} });
+  assert.equal(missing.shouldRemoveEndpoint, true);
+
+  const serverErr = await client.send({ endpoint: 'https://push.example/500', payload: {} });
+  assert.equal(serverErr.ok, false);
+  assert.equal(serverErr.shouldRemoveEndpoint, false);
+});
+
+test('UnifiedPush payload builders match NozzleCast Android PushEventPayload contract', () => {
+  assert.equal(mapPrintState('Printing'), 'PRINTING');
+  assert.equal(mapPrintState('Paused'), 'PAUSED');
+  assert.equal(mapPrintState('Complete'), 'FINISHED');
+  assert.equal(mapPrintState('Failed'), 'FAILED');
+  assert.equal(mapPrintState('Stopped'), 'STOPPED');
+  assert.equal(mapPrintState('Disconnected'), 'DISCONNECTED');
+
+  assert.deepEqual(
+    buildUnifiedPushAlertPayload({
+      id: 'id-1',
+      title: 'HMS Error',
+      body: 'Nozzle clogged',
+      event: 'print_failed',
+      printer: 'Lab H3C',
+      photoID: 'p-1',
+      timeSensitive: true,
+      receivedAt: '2026-12-03T12:00:00.000Z',
+    }),
+    {
+      type: 'alert',
+      id: 'id-1',
+      title: 'HMS Error',
+      body: 'Nozzle clogged',
+      event: 'print_failed',
+      printer: 'Lab H3C',
+      photoID: 'p-1',
+      timeSensitive: true,
+      receivedAt: '2026-12-03T12:00:00.000Z',
+    },
+  );
+
+  assert.deepEqual(
+    buildUnifiedPushPrintUpdatePayload({
+      printerId: 'bb-1',
+      printerName: 'Lab H3C',
+      stateLabel: 'Printing',
+      jobName: 'Bracket.3mf',
+      progressFraction: 0.644,
+      currentLayer: 80,
+      totalLayers: 125,
+      remainingMinutes: 24,
+      hmsCount: 1,
+      hmsSeverity: 'warning',
+      coverAvailable: true,
+    }),
+    {
+      type: 'print_update',
+      printerId: 'bb-1',
+      printerName: 'Lab H3C',
+      state: 'PRINTING',
+      jobName: 'Bracket.3mf',
+      progress: 64,
+      currentLayer: 80,
+      totalLayers: 125,
+      remainingMinutes: 24,
+      hmsCount: 1,
+      hmsSeverity: 'warning',
+      coverAvailable: true,
+    },
+  );
+
+  assert.deepEqual(
+    buildUnifiedPushPrintEndPayload({
+      printerId: 'bb-1',
+      printerName: 'Lab H3C',
+      stateLabel: 'Complete',
+      jobName: 'Bracket.3mf',
+    }),
+    {
+      type: 'print_end',
+      printerId: 'bb-1',
+      printerName: 'Lab H3C',
+      state: 'FINISHED',
+      jobName: 'Bracket.3mf',
+    },
+  );
+});
