@@ -4,6 +4,7 @@ const { normalizedID } = require('./parsing');
 const { CoverUnavailableError } = require('./printerCover');
 const { renderCover, parseRenderOptions, InvalidRenderOptions } = require('./coverRender');
 const { isValidEndpoint } = require('./unifiedPushStore');
+const { isValidP256dh, isValidAuthSecret } = require('./webPushCrypto');
 
 // Constant-time comparison, so response timing can't be used to guess the secret byte by byte.
 // timingSafeEqual needs equal-length inputs, so both sides are zero-padded to the longer one and
@@ -271,6 +272,14 @@ function createServer({ tokenStore, deviceTokenStore, activityTokenStore, unifie
     }
     if ((p256dh !== null && typeof p256dh !== 'string') || (auth !== null && typeof auth !== 'string')) {
       return res.status(400).json({ error: 'invalid body: p256dh and auth must be strings when provided' });
+    }
+    const hasP256dh = p256dh !== null;
+    const hasAuth = auth !== null;
+    if (hasP256dh !== hasAuth) {
+      return res.status(400).json({ error: 'invalid body: p256dh and auth must both be set or both omitted' });
+    }
+    if (hasP256dh && (!isValidP256dh(p256dh) || !isValidAuthSecret(auth))) {
+      return res.status(400).json({ error: 'invalid body: p256dh must be a valid P-256 key and auth must be 16 random bytes (base64url)' });
     }
     await unifiedPushStore.upsert({ deviceKey: deviceKey.trim(), endpoint, p256dh, auth });
     console.log(`Registered UnifiedPush endpoint for device "${deviceKey.trim()}"`);

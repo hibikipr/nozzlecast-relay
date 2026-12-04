@@ -26,8 +26,8 @@ Registers or updates a UnifiedPush endpoint keyed by `deviceKey` in `unifiedpush
 |---|---|---|---|
 | `deviceKey` | `string` | Yes | Non-empty after trim, max `256` chars |
 | `endpoint` | `string` | Yes | Valid `http:` or `https:` URL, max `2048` chars |
-| `p256dh` | `string \| null` | No | Optional WebPush key string (defaults to `null`) |
-| `auth` | `string \| null` | No | Optional WebPush auth secret string (defaults to `null`) |
+| `p256dh` | `string \| null` | No | Optional base64url uncompressed P-256 public key (65 bytes, `0x04\|\|X\|\|Y`). Must be paired with `auth`. |
+| `auth` | `string \| null` | No | Optional base64url 16-byte WebPush authentication secret. Must be paired with `p256dh`. |
 
 ### Responses
 
@@ -60,9 +60,12 @@ Unregisters a UnifiedPush device by `deviceKey`.
 
 ## Outbound Payloads Pushed to UnifiedPush Endpoints
 
-The relay sends `POST <endpoint>` with headers:
+The relay sends `POST <endpoint>` with:
 
-- `Content-Type: application/json`
+- When `p256dh` and `auth` are registered: `Content-Type: application/octet-stream`,
+  `Content-Encoding: aes128gcm`, and an RFC 8291 / RFC 8188 end-to-end encrypted binary payload.
+- Without `p256dh` / `auth`: `Content-Type: application/json` plaintext UTF-8 JSON (backward
+  compatibility).
 - `TTL: 300` (default)
 - `Urgency: normal` (`high` on print start / alert; `low` on periodic corrections)
 

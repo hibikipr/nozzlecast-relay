@@ -745,13 +745,16 @@ When Bambuddy's Webhook provider posts to `POST /bambuddy/alerts`:
   (requires `notifications:read`) to replay any failed deliveries to the learned webhook provider
   while the relay was offline (without photos, since Bambuddy logs do not retain image payloads).
 
-## UnifiedPush (Android, `src/unifiedPushStore.js`, `src/unifiedPushClient.js`)
+## UnifiedPush (Android, `src/unifiedPushStore.js`, `src/unifiedPushClient.js`, `src/webPushCrypto.js`)
 
 Android clients register HTTP/HTTPS distributor endpoints keyed by `deviceKey` in
-`unifiedpush-devices.json` (`POST`/`DELETE /unifiedpush/register`). Both Bambuddy alerts and poller
-lifecycle transitions (`print_update`, `print_end`) fan out to registered UnifiedPush endpoints even
-when `APNS_*` keys are completely unset. Any `404` or `410` distributor response automatically
-prunes that `deviceKey`.
+`unifiedpush-devices.json` (`POST`/`DELETE /unifiedpush/register`). When a device supplies valid
+RFC 8291 keys (`p256dh` P-256 uncompressed point + `auth` 16-byte secret, base64url), outbound
+pushes are end-to-end encrypted using RFC 8291 + RFC 8188 (`Content-Encoding: aes128gcm`,
+`Content-Type: application/octet-stream`); devices without keys continue to receive plaintext JSON
+for backward compatibility. Both Bambuddy alerts and poller lifecycle transitions (`print_update`,
+`print_end`) fan out to registered UnifiedPush endpoints even when `APNS_*` keys are completely
+unset. Any `404` or `410` distributor response automatically prunes that `deviceKey`.
 
 ## Persistent printer & archive covers (`src/printerCover.js`, `src/archiveCovers.js`, `src/coverRender.js`)
 

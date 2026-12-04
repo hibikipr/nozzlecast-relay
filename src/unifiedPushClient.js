@@ -1,3 +1,5 @@
+const { encryptAes128Gcm } = require('./webPushCrypto');
+
 function mapPrintState(stateLabel) {
   switch (stateLabel) {
     case 'Printing':
@@ -93,15 +95,27 @@ class UnifiedPushClient {
     this.timeoutMs = timeoutMs;
   }
 
-  async send({ endpoint, payload, ttlSeconds = 300, urgency = 'normal' }) {
+  async send({ endpoint, payload, p256dh = null, auth = null, ttlSeconds = 300, urgency = 'normal' }) {
+    const jsonBytes = Buffer.from(JSON.stringify(payload), 'utf8');
+    const useEncryption = typeof p256dh === 'string' && p256dh.length > 0 && typeof auth === 'string' && auth.length > 0;
+    const headers = {
+      TTL: String(ttlSeconds),
+      Urgency: urgency,
+    };
+    let requestBody;
+    if (useEncryption) {
+      headers['Content-Type'] = 'application/octet-stream';
+      headers['Content-Encoding'] = 'aes128gcm';
+      requestBody = encryptAes128Gcm({ plaintext: jsonBytes, p256dh, auth });
+    } else {
+      headers['Content-Type'] = 'application/json';
+      requestBody = jsonBytes.toString('utf8');
+    }
+
     const response = await this.fetchImpl(endpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        TTL: String(ttlSeconds),
-        Urgency: urgency,
-      },
-      body: JSON.stringify(payload),
+      headers,
+      body: requestBody,
       signal: AbortSignal.timeout(this.timeoutMs),
     });
 
