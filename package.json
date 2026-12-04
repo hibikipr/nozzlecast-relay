@@ -20,6 +20,7 @@
   "dependencies": {
     "basic-ftp": "^6.2.6",
     "express": "^4.19.2",
+    "express-rate-limit": "^8.7.5",
     "jsonwebtoken": "^9.0.2",
     "sharp": "^0.35.4",
     "yauzl": "^3.4.0"

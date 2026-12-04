@@ -491,6 +491,8 @@ async function main() {
         const result = await unifiedPushClient.send({
           endpoint: entry.endpoint,
           payload,
+          p256dh: entry.p256dh ?? null,
+          auth: entry.auth ?? null,
           ttlSeconds: 300,
           urgency,
         });

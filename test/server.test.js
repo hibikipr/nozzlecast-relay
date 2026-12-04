@@ -457,6 +457,38 @@ test('POST and DELETE /unifiedpush/register authenticate, validate, and manage e
   assert.equal(upStore.list().length, 1);
   assert.equal(upStore.get('android-1').endpoint, 'https://ntfy.sh/up-topic');
 
+  // Half-specified or invalid RFC 8291 keys fail with 400; valid keys persist cleanly.
+  assert.equal(
+    (await auth(request(app).post('/unifiedpush/register')).send({
+      deviceKey: 'android-1',
+      endpoint: 'https://ntfy.sh/up-topic',
+      p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+      auth: null,
+    })).status,
+    400,
+  );
+  assert.equal(
+    (await auth(request(app).post('/unifiedpush/register')).send({
+      deviceKey: 'android-1',
+      endpoint: 'https://ntfy.sh/up-topic',
+      p256dh: 'not-a-p256-key',
+      auth: 'BTBZMqHH6r4Tts7J_aSIgg',
+    })).status,
+    400,
+  );
+  const regEncrypted = await auth(request(app).post('/unifiedpush/register')).send({
+    deviceKey: 'android-1',
+    endpoint: 'https://ntfy.sh/up-topic',
+    p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+    auth: 'BTBZMqHH6r4Tts7J_aSIgg',
+  });
+  assert.equal(regEncrypted.status, 200);
+  assert.equal(
+    upStore.get('android-1').p256dh,
+    'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+  );
+  assert.equal(upStore.get('android-1').auth, 'BTBZMqHH6r4Tts7J_aSIgg');
+
   assert.equal((await request(app).delete('/unifiedpush/register').send({ deviceKey: 'android-1' })).status, 401);
   assert.equal((await auth(request(app).delete('/unifiedpush/register')).send({})).status, 400);
   const del = await auth(request(app).delete('/unifiedpush/register')).send({ deviceKey: 'android-1' });

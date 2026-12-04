@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
@@ -11,6 +12,12 @@ const {
   buildUnifiedPushPrintUpdatePayload,
   buildUnifiedPushPrintEndPayload,
 } = require('../src/unifiedPushClient');
+const {
+  isValidP256dh,
+  isValidAuthSecret,
+  encryptAes128Gcm,
+  decryptAes128Gcm,
+} = require('../src/webPushCrypto');
 
 async function freshStore() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'up-store-'));
@@ -181,4 +188,71 @@ test('UnifiedPush payload builders match NozzleCast Android PushEventPayload con
       jobName: 'Bracket.3mf',
     },
   );
+});
+
+test('RFC 8291 webPushCrypto matches Section 5 test vector and validates P-256 keys', () => {
+  const expectedBodyB64 =
+    'DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27ml' +
+    'mlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPT' +
+    'pK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN';
+  const expectedBody = Buffer.from(expectedBodyB64, 'base64url');
+  const salt = expectedBody.subarray(0, 16);
+  const p256dh = 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4';
+  const auth = 'BTBZMqHH6r4Tts7J_aSIgg';
+
+  assert.equal(isValidP256dh(p256dh), true);
+  assert.equal(isValidP256dh('bad-key'), false);
+  assert.equal(isValidAuthSecret(auth), true);
+  assert.equal(isValidAuthSecret('short'), false);
+
+  const encrypted = encryptAes128Gcm({
+    plaintext: 'When I grow up, I want to be a watermelon',
+    p256dh,
+    auth,
+    salt,
+    localPrivateKey: 'yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw',
+    recordSize: 4096,
+  });
+  assert.equal(encrypted.toString('base64url'), expectedBodyB64);
+
+  const decrypted = decryptAes128Gcm({
+    body: encrypted,
+    privateKey: 'q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94',
+    auth,
+  });
+  assert.equal(decrypted.toString('utf8'), 'When I grow up, I want to be a watermelon');
+});
+
+test('UnifiedPushClient encrypts payload with aes128gcm when p256dh and auth are registered', async () => {
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  const p256dh = ecdh.getPublicKey(null, 'uncompressed').toString('base64url');
+  const privateKey = ecdh.getPrivateKey().toString('base64url');
+  const auth = crypto.randomBytes(16).toString('base64url');
+
+  const requests = [];
+  const client = new UnifiedPushClient({
+    fetchImpl: async (url, init) => {
+      requests.push({ url, init });
+      return new Response('accepted', { status: 202 });
+    },
+  });
+
+  const payload = { type: 'print_update', printerId: 'bb-1', progress: 42 };
+  const result = await client.send({
+    endpoint: 'https://ntfy.example/up-e2e',
+    payload,
+    p256dh,
+    auth,
+    ttlSeconds: 300,
+    urgency: 'normal',
+  });
+  assert.equal(result.ok, true);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].init.headers['Content-Type'], 'application/octet-stream');
+  assert.equal(requests[0].init.headers['Content-Encoding'], 'aes128gcm');
+  assert.ok(Buffer.isBuffer(requests[0].init.body));
+
+  const plain = decryptAes128Gcm({ body: requests[0].init.body, privateKey, auth });
+  assert.deepEqual(JSON.parse(plain.toString('utf8')), payload);
 });

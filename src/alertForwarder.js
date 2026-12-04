@@ -302,6 +302,8 @@ class AlertForwarder {
           const result = await this.unifiedPushClient.send({
             endpoint: entry.endpoint,
             payload,
+            p256dh: entry.p256dh ?? null,
+            auth: entry.auth ?? null,
             ttlSeconds: 86400,
             urgency: timeSensitive ? 'high' : 'normal',
           });
