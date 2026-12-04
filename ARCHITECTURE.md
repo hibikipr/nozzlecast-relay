@@ -3,7 +3,7 @@
 Current-state design reference for this repo, consolidated from the point-in-time design docs
 under `docs/superpowers/specs/`. Those docs remain as the full investigation history (what broke,
 how it was found, what was tried) — this document describes how the system actually works today.
-Last reconciled: 2026-09-03.
+Last reconciled: 2026-12-04.
 
 ## Problem this exists to solve
 
@@ -35,10 +35,13 @@ that has to keep working with the phone locked.
 ## Non-goals
 
 - Multi-tenant/SaaS operation — built for one operator's own printers and devices.
-- Replacing NozzleCast's ntfy → Firebase → NSE pipeline for in-app notification history / non-Live-
-  Activity push notifications — untouched, orthogonal to this relay.
-- A retry/dead-letter queue for failed APNs sends beyond what's described under Error handling —
-  not justified at this volume (single operator, a handful of print-starts per day).
+- A retry/dead-letter queue for failed APNs or UnifiedPush sends beyond what's described under
+  Error handling — not justified at this volume (single operator, a handful of print-starts per day).
+
+*(Earlier versions listed "not replacing ntfy → Firebase → NSE" as a non-goal. The relay now accepts
+Bambuddy's webhook at `POST /bambuddy/alerts`, forwards alerts over APNs/UnifiedPush/`GET /alerts`
+with server-side muting, and lets NozzleCast turn off ntfy/Firebase automatically once webhook
+delivery is confirmed active.)*
 
 ## Processes and modules
 
@@ -46,77 +49,77 @@ Single Node.js service (`nozzlecast-relay`), one process:
 
 | Module | Responsibility |
 |---|---|
-| `index.js` | Orchestration: wires every other module together, owns `sendPushToStart`/`sendActivityUpdate`/`sendBackgroundWake`, the startup APNs auth check, and both trigger sources' callback wiring. |
-| `config.js` | Env var parsing/validation/defaults. |
-| `server.js` | Express HTTP API — the three `/register*` endpoint families plus `/healthz`. |
-| `tokenStore.js` | Generic JSON-file-backed token store, used for both push-to-start tokens (`tokens.json`) and plain device tokens (`device-tokens.json`). |
-| `activityTokenStore.js` | Per-printer store of the per-activity push tokens, keyed by `printerID` and holding one token per device watching that print (`activity-tokens.json`). |
-| `bambuddyPoller.js` | Polls Bambuddy's own API for printer state, the other trigger source. |
-| `printerStateClassifier.js` | Pure `gcode_state` transition → event classification (`start`/`pause`/`resume`/`finish`/`failed`). |
+| `index.js` | Orchestration: wires every module, owns `sendPushToStart`/`sendActivityUpdate`/`sendBackgroundWake`/`sendUnifiedPush*`, APNs startup auth checks, orphan channel cleanup, and poller wiring. |
+| `config.js` | Env var parsing/validation/defaults (optional APNs keys all-or-none). |
+| `server.js` | Express HTTP API — all registration, UnifiedPush, Bambuddy alert/feed/mute/photo, cover, archive cover, and health routes. |
+| `atomicJsonFile.js` | Crash-safe `.tmp` → fsync → rename writer with serialized promise queue and `.bak` recovery. |
+| `tokenStore.js` | JSON-file-backed token store for push-to-start (`tokens.json`) and plain APNs device wake tokens (`device-tokens.json`). |
+| `activityTokenStore.js` | Per-printer store of per-activity tokens and iOS 18+ broadcast channels (`activity-tokens.json`). |
+| `wakeRetryPolicy.js` | Tracks exponential-backoff background wake retries (1–32 min, max 6 attempts/print) when devices haven't yet posted `/register-activity`. |
+| `liveActivityChannels.js` | APNs Broadcast Channel creation, publishing, and orphan cleanup (`LIVE_ACTIVITY_CHANNELS=true`). |
+| `alertForwarder.js` | Ingests Bambuddy webhooks, downsizes photos to disk (`alert-photos/`), filters per-device mutes (`alerts.json`), serves polling feed (`alert-feed.json`), forwards APNs/UnifiedPush alerts, and catches up missed alerts via Bambuddy logs. |
+| `bambuddyPoller.js` | Polls Bambuddy's own API for printer state transitions. |
+| `printerStateClassifier.js` | Pure `gcode_state` transition → event classification (`start`/`pause`/`resume`/`finish`/`failed`/`disconnected`). |
 | `hmsIssueDebouncer.js` | Debounces Bambuddy's flaky `hms_errors` presence across polls. |
 | `hmsIssues.js` | Pure severity mapping: confirmed HMS entries → `{issueSeverity, issueCount}` badge. |
 | `parsing.js` | `normalizedID` — the canonical printer key, twin of NozzleCast's Swift implementation. |
-| `bambuddyClient.js` | Minimal REST client for Bambuddy's API (`printers()`, `status()`, cover/snapshot/stream-token). |
+| `bambuddyClient.js` | Minimal REST client for Bambuddy's API (`printers()`, `status()`, `archives()`, `notificationLogs()`, cover/snapshot/stream-token). |
 | `printerIdCache.js` | `printerID` (relay's normalized identity) → Bambuddy's own numeric printer id. |
 | `bambuddyEnrichment.js` | Pure mapping from a Bambuddy status DTO onto content-state enrichment fields. |
-| `imageDownscale.js` | `sharp`-based resize+JPEG-quality-loop, matching the app's own image budget exactly. |
-| `printerCover.js` | Cover image of a printer's job: Bambuddy's `/cover` first, else the 3MF read off the printer; per-job cache, failure backoff, single-flight. Behind `GET /cover` and the Live Activity's `coverImage`. |
+| `imageDownscale.js` | `sharp`-based resize+WebP/JPEG loop matching NozzleCast's Live Activity byte budget. |
+| `printerCover.js` | Cover image service + persistent per-printer disk store (`printer-covers/`): Bambuddy's `/cover` first, else 3MF read off the printer over FTPS; per-job cache, failure backoff, single-flight. |
 | `printerFtps.js` | Downloads a job's 3MF from the printer over implicit FTPS (990, `bblp`, access code from `PRINTER_ACCESS_CODES`). |
-| `printFile.js` | Pure 3MF helpers: the file names a job is stored under (`/` → `2f`), where to look, plate render extraction. |
-| `coverRender.js` | Resize/format of a cover for `GET /cover` (PNG, baseline JPEG, raw RGB565). |
+| `printFile.js` | Pure 3MF/gcode helpers: file naming (`/` → `2f`), plate render extraction, predicted run time. |
+| `archiveCovers.js` | Captures/backfills 256×256 JPEG covers keyed by Bambuddy archive ID (`archive-covers/`, capped at 3000 files). |
+| `coverRender.js` | Resize/format of a cover for `GET /cover` (PNG, baseline JPEG, raw RGB565, `bg=auto` contrast backdrop). |
 | `apnsAuth.js` | ES256 JWT construction/caching for APNs auth (per environment). |
 | `apnsClient.js` | Raw HTTP/2 POST to APNs, `shouldRemoveToken`/`ok` result shape. |
-| `payload.js` | Builds the three APNs payload shapes (push-to-start, activity update/end, background wake). |
-| `unifiedPushStore.js` | JSON-file-backed store of registered UnifiedPush endpoints keyed by `deviceKey` (`unifiedpush-devices.json`). |
+| `payload.js` | Builds the three APNs payload shapes (push-to-start, activity update/end, background wake) plus forwarded alert APNs payloads. |
+| `unifiedPushStore.js` | JSON-file-backed store of registered Android UnifiedPush endpoints keyed by `deviceKey` (`unifiedpush-devices.json`). |
 | `unifiedPushClient.js` | HTTP POST client and JSON payload builders (`alert`, `print_update`, `print_end`) for Android UnifiedPush distributors. |
 
-## Token stores
+## Data directory & persistent stores (`DATA_DIR`, default `/data`)
 
-Three separate JSON files under `/data` (mounted volume, survives restarts/redeploys):
+All persistent JSON stores write via `AtomicJsonFile` (`atomicJsonFile.js`): serialize writes per
+file through a promise queue, `fsync` the `.tmp` write before rename, and preserve `<file>.bak` for
+corruption recovery:
 
-- **`tokens.json`** — ActivityKit push-to-start tokens, one entry per device: `{ token,
-  environment, registeredAt }`.
-- **`device-tokens.json`** — plain APNs device tokens, same shape, used for the background-wake
-  push.
-- **`unifiedpush-devices.json`** — Android UnifiedPush registrations, keyed by `deviceKey`:
-  `{ deviceKey, endpoint, p256dh, auth, registeredAt, updatedAt }`. Also works when APNs keys are absent.
-- **`activity-tokens.json`** — one entry per printer, each holding a **list** of per-activity
-  ActivityKit push tokens: one per device currently showing that print's Live Activity, plus the
-  print's `startedAt`/`printerName` and its cached `coverImage`. The former come from the poller's
-  start transition, the latter from each app's `/register-activity` call. Every activity update/end
-  push has to carry the entire content-state, so `startedAt` is tracked here rather than asked back
-  from the app. Entries written before tokens became a list (a single top-level
-  `token`/`environment`/`registeredAt`) are migrated on load.
-
-All three are loaded at startup and rewritten on every register/deregister/prune, via the shared
-`AtomicJsonFile` helper (`atomicJsonFile.js`): write to a `.tmp` path, then rename over the real
-file. Writes to the same file are serialized through a promise queue — **confirmed live
-2026-09-06 that this queuing is load-bearing, not defensive**: a burst of rapid `/register-device`
-retries fired concurrent `upsert()` calls, both writing the same fixed `.tmp` path, and whichever
-`fs.rename` ran second threw `ENOENT` (the first rename had already consumed it) as an unhandled
-rejection that crashed the whole process. Docker's `restart: unless-stopped` brought it back
-automatically, but the underlying race was real. Each queued write reads its store's *current*
-in-memory state at its own turn (not a snapshot from when it was queued), so serializing never
-drops an update — it just guarantees they land one at a time.
+- **`tokens.json`** — ActivityKit push-to-start tokens (`{ token, environment, registeredAt }`).
+- **`device-tokens.json`** — plain APNs device tokens used for background wake pushes.
+- **`activity-tokens.json`** — per-printer Live Activity state (`startedAt`, `printerName`, cached
+  `coverImage`, active APNs token list, and iOS 18+ broadcast `channels`).
+- **`unifiedpush-devices.json`** — Android UnifiedPush registrations keyed by `deviceKey`
+  (`{ deviceKey, endpoint, p256dh, auth, registeredAt, updatedAt }`).
+- **`alerts.json`** — per-device muted alert lists, webhook activation timestamp (`webhookSeenAt`),
+  learned Bambuddy provider ID, and log catch-up cursor.
+- **`alert-feed.json`** & **`alert-photos/`** — rolling 200-item / 7-day alert feed and shrunk JPEG/PNG
+  camera snapshots attached to forwarded alerts.
+- **`printer-covers/`** & **`archive-covers/`** — last cover per printer across restarts, plus 256×256
+  composed JPEG covers keyed by Bambuddy archive ID (pruned past 3000 files).
 
 ## HTTP API
 
-- `POST /register` / `DELETE /register` — bearer-token protected (`RELAY_AUTH_SECRET`). Body
-  `{ token, environment }`. Upserts/removes by token value in `tokens.json`.
-- `POST /register-device` / `DELETE /register-device` — same shape and auth, against
-  `device-tokens.json`.
-- `POST /register-activity` — same auth. Body `{ token, printerID, environment }`. Upserts into
-  `activity-tokens.json`, keyed by `printerID` (re-normalized server-side through the same
-  `normalizedID()` the relay uses internally, so a lookup always matches even if the app forwards
-  something other than the exact `attributes.printerID` it was given at start). Additive across
-  devices: a second device registering for the same print joins the list rather than evicting the
-  first. Logs `Registered activity token for printer "X" (environment) -- N device(s) now watching
-  this print` on success — the arrival time was added so a registration's exact moment is visible
-  in logs (see Background wake retry below), and the device count so a second device joining is
-  visible at all, which it was not while registrations silently replaced each other. No `DELETE /register-activity` — a stale token is superseded by the next print's
-  registration, or cleared automatically on a dead-token APNs response.
-- `GET /healthz` — unauthenticated, for the Docker healthcheck.
-- `POST /unifiedpush/register` / `DELETE /unifiedpush/register` — bearer-token protected (`RELAY_AUTH_SECRET`). Upserts/removes Android UnifiedPush endpoints keyed by `deviceKey` in `unifiedpush-devices.json`. Without Apple push keys (`APNS_*`), UnifiedPush devices still receive real-time alerts (`alertForwarder.js`) and print transitions/updates (`bambuddyPoller.js`).
+See the **[nozzlecast-relay Wiki](https://github.com/hibikipr/nozzlecast-relay/wiki)** (or [`docs/wiki/`](docs/wiki/))
+for full request/response schemas, headers, error codes, and `curl` examples. Summary of all endpoints:
+
+- `GET /healthz` — unauthenticated Docker healthcheck (`{ ok: true }`).
+- `POST /register`, `DELETE /register` — bearer-token protected (`RELAY_AUTH_SECRET`); manages
+  push-to-start tokens in `tokens.json`.
+- `POST /register-device`, `DELETE /register-device` — bearer-token protected; manages plain APNs
+  wake tokens in `device-tokens.json`.
+- `POST /register-activity` — bearer-token protected; additively registers per-activity tokens per
+  printer (`normalizedID(printerID)`), storing one token per device watching the print. No
+  `DELETE /register-activity` — stale tokens are cleared on print change or dead-token APNs responses.
+- `GET /channel/:printerID` — bearer-token protected; returns active iOS 18+ APNs broadcast channel IDs
+  for foreground-started Live Activities (`404` when unavailable).
+- `POST /unifiedpush/register`, `DELETE /unifiedpush/register` — bearer-token protected; registers or
+  removes Android UnifiedPush endpoints keyed by `deviceKey` (`unifiedpush-devices.json`).
+- `POST /bambuddy/alerts`, `GET /alerts/status`, `GET /alerts`, `PUT /muted-alerts`, `GET /alert-photo/:id` —
+  bearer-token protected; ingests Bambuddy webhook alerts, exposes feed polling and alert photos, and
+  replaces a device's muted `{ title, body }` list.
+- `GET /cover/:printerID`, `GET /cover/archive/:archiveId` — accepts `RELAY_AUTH_SECRET` or `COVER_API_KEY`
+  (`Authorization: Bearer` or `?key=`); renders current/last printer covers (`png`, `jpeg`, `rgb565`)
+  and 256×256 archived print covers with `ETag`/`304` caching.
 
 ## Trigger source
 
@@ -485,8 +488,8 @@ the app has woken), so it has to look as good as a few kilobytes allow.
 
 `coverImage` goes through `printerCover.js`, the same source as the `GET /cover` API (see README,
 "Cover image API"): Bambuddy's `/cover`, and when that has nothing, the job's 3MF read straight off
-the printer over FTPS for a printer listed in `PRINTER_ACCESS_CODES`. Bambuddy finds no cover for a
-cloud print (it reads the Bambu Cloud S3 download link as internal storage and skips the lookup) or
+the printer over FTPS for a printer listed in `PRINTER_ACCESS_CODES`. Bambuddy finds no cover for an
+HTTPS-dispatched print (it reads the Bambu Cloud S3 download link as internal storage and skips the lookup) or
 for a job name with a `/` (stored by the printer as `2f`) -- maziggy/bambuddy#3382, closed as out
 of scope -- so this is the only way those prints get one. The rest of this section describes the
 Bambuddy side.
@@ -723,20 +726,60 @@ it did before channels.
 nothing about any one device, and there are no dead tokens to prune. Delivery per channel is
 visible in Apple's Push Notifications Console (production only).
 
+## Alert forwarding, feed & muting (`src/alertForwarder.js`)
+
+When Bambuddy's Webhook provider posts to `POST /bambuddy/alerts`:
+- `webhookSeenAt` is recorded and persisted in `alerts.json`, causing `GET /alerts/status` to report
+  `active: true`. NozzleCast checks this status and disables ntfy/Firebase alert subscriptions only
+  after the relay proves active.
+- If `body.image` (base64) is included, `AlertForwarder` decodes it, resizes within `1280px` at JPEG
+  quality `72` (`mozjpeg: true`), and stores it atomically in `DATA_DIR/alert-photos/<uuid>.jpg`
+  (or in-memory with a 6h TTL when `photoDir` is unset).
+- Every alert is recorded in `alert-feed.json` (max `200` items, `7` days TTL) for `GET /alerts`.
+- When forwarding over APNs (unless disabled) or UnifiedPush, any device whose exact `(title, body)`
+  rule (or truncated `1500`-char body) appears in `alerts.json`'s `mutes[token]` is skipped before
+  dispatch. Time-sensitive events (`print_failed`, `printer_error`, `ai_failure_detection`,
+  `plate_not_empty`, `printer_offline`) set `interruption-level: time-sensitive` on APNs and
+  `timeSensitive: true` on UnifiedPush / `/alerts`.
+- Every 5 minutes (`CATCH_UP_INTERVAL_MS`), `AlertForwarder` queries Bambuddy's notification logs
+  (requires `notifications:read`) to replay any failed deliveries to the learned webhook provider
+  while the relay was offline (without photos, since Bambuddy logs do not retain image payloads).
+
+## UnifiedPush (Android, `src/unifiedPushStore.js`, `src/unifiedPushClient.js`)
+
+Android clients register HTTP/HTTPS distributor endpoints keyed by `deviceKey` in
+`unifiedpush-devices.json` (`POST`/`DELETE /unifiedpush/register`). Both Bambuddy alerts and poller
+lifecycle transitions (`print_update`, `print_end`) fan out to registered UnifiedPush endpoints even
+when `APNS_*` keys are completely unset. Any `404` or `410` distributor response automatically
+prunes that `deviceKey`.
+
+## Persistent printer & archive covers (`src/printerCover.js`, `src/archiveCovers.js`, `src/coverRender.js`)
+
+- `GET /cover/:printerID` resolves printers by Bambuddy name (normalized via `parsing.js`) or serial,
+  prefers Bambuddy's `/cover`, and falls back to implicit FTPS (port 990) via `PRINTER_ACCESS_CODES`
+  for HTTPS-dispatched prints or `/` job names (mapped to `2f` / `_`). Each printer's latest render
+  is cached on disk under `DATA_DIR/printer-covers/` so restarts don't wake sleeping printers.
+- `ArchiveCoverService` captures a `256×256` contrast-backed JPEG (`DATA_DIR/archive-covers/<id>.jpg`,
+  pruned past `3000` files) as prints run, and backfills older Bambuddy archives without thumbnails
+  from the printer's FTPS storage only when plate timing matches within `10%` and no newer print
+  overwrote the file.
+
 ## Configuration
 
 | Var | Purpose |
 |---|---|
-| `RELAY_AUTH_SECRET` | Bearer secret required on `/register`, `/register-device`, `/register-activity`, and their `DELETE` variants |
-| `APNS_KEY_PATH` / `APNS_KEY_ID` | Mounted **production** `.p8` auth key path/ID |
-| `APNS_SANDBOX_KEY_PATH` / `APNS_SANDBOX_KEY_ID` | Mounted **sandbox/development** `.p8` auth key path/ID — a separate key pair, not one shared across environments (confirmed: a production-scoped key's JWT got a 403 `BadEnvironmentKeyInToken` from the sandbox host, the same JWT got a normal 400 `BadDeviceToken` from production) |
-| `APNS_TEAM_ID` | Apple Developer Team ID, shared by both keys |
-| `APNS_BUNDLE_ID` | NozzleCast's bundle ID — the Live Activity topic is derived by appending `.push-type.liveactivity`; the background-wake push uses the bare bundle ID as its topic instead |
+| `RELAY_AUTH_SECRET` | Bearer secret required on registration, alert, UnifiedPush, and cover endpoints |
+| `APNS_KEY_PATH` / `APNS_KEY_ID` | Optional (all-or-none APNs group): mounted **production** `.p8` auth key path/ID |
+| `APNS_SANDBOX_KEY_PATH` / `APNS_SANDBOX_KEY_ID` | Optional (all-or-none APNs group): mounted **sandbox/development** `.p8` auth key path/ID |
+| `APNS_TEAM_ID` | Optional (all-or-none APNs group): Apple Developer Team ID shared by both keys |
+| `APNS_BUNDLE_ID` | Optional (all-or-none APNs group): NozzleCast's bundle ID (`.push-type.liveactivity` appended for Live Activity topic; bare bundle ID for background wakes) |
 | `BAMBUDDY_URL` | Base URL of the Bambuddy instance |
-| `BAMBUDDY_API_KEY` | Bambuddy API key — recommend a dedicated, read-only key (Bambuddy supports scoped keys independent of print-control/queue permissions); the relay never needs to control anything |
+| `BAMBUDDY_API_KEY` | Bambuddy API key — recommend a dedicated, read-only key (`notifications:read` needed for missed-alert log catch-up) |
 | `BAMBUDDY_POLL_INTERVAL_MS` | Default `15000` — how often Bambuddy is polled for `gcode_state` transitions |
-| `LIVE_ACTIVITY_CORRECTION_INTERVAL_MS` | Default `600000` (10 min); this deploy runs `60000` (1 min) since real print jobs run ~9 minutes and the 10-minute default never fired at all |
-| `LIVE_ACTIVITY_CHANNELS` | Default off; `true` enables broadcast channels — see "Broadcast channels" below. Must be forwarded in the compose `environment:` block (see the gotcha below) |
+| `LIVE_ACTIVITY_CORRECTION_INTERVAL_MS` | Default `600000` (10 min); set shorter (e.g. `60000`) for short prints or frequent corrections |
+| `LIVE_ACTIVITY_CHANNELS` | Default off; `true` enables iOS 18+ broadcast channels — see "Broadcast channels" above |
+| `PRINTER_ACCESS_CODES` | Optional `<serial or name>:<LAN access code>` pairs for implicit FTPS cover extraction |
+| `COVER_API_KEY` | Optional read-only key accepted by `GET /cover/:printerID` and `GET /cover/archive/:archiveId` |
 | `DATA_DIR` | Default `/data` |
 | `PORT` | Default `3000` |
 
@@ -747,9 +790,12 @@ by Compose until added to that block explicitly.
 
 ## Testing
 
-185/185 tests passing as of 2026-09-03. Unit tests for every pure module (title/state
-classification, payload builders, enrichment mapping, image downscaling, JWT construction, all
-three token stores) plus HTTP-level tests (supertest) for every endpoint including auth rejection.
+358/358 tests passing (`npm test`, Node's built-in test runner). CI runs `npm test` on every PR via
+`.github/workflows/ci.yml`, and `.github/workflows/docker-publish.yml` publishes multi-arch container
+images to GHCR on GitHub releases. Unit tests cover every pure module (title/state
+classification, payload builders, UnifiedPush payloads, enrichment mapping, image downscaling, cover
+rendering, archive cover backfill trust rules, JWT construction, debouncer/wake retry policies, all
+JSON stores) plus HTTP-level tests (supertest) for every endpoint including auth rejection.
 `bambuddyPoller.test.js` covers the polling loop itself via a fake `bambuddyClient` and injectable
 `now()` (no real timers): baseline-only first observation, every transition type, resume correctly
 distinguished from a fresh start, new-vs-stale HMS codes, correction timing, and

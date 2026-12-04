@@ -1,23 +1,32 @@
 services:
   nozzlecast-relay:
     build: .
+    # Or track a prebuilt release image from GHCR:
+    # image: ghcr.io/hibikipr/nozzlecast-relay:latest
     restart: unless-stopped
     ports:
       - "3000:3000"
     environment:
       RELAY_AUTH_SECRET: "${RELAY_AUTH_SECRET}"
-      APNS_KEY_PATH: "/secrets/AuthKey.p8"
-      APNS_KEY_ID: "${APNS_KEY_ID}"
-      APNS_SANDBOX_KEY_PATH: "/secrets/AuthKey-Sandbox.p8"
-      APNS_SANDBOX_KEY_ID: "${APNS_SANDBOX_KEY_ID}"
-      APNS_TEAM_ID: "ABCDE12345"
-      APNS_BUNDLE_ID: "com.example.NozzleCast"
-      BAMBUDDY_URL: "https://your-bambuddy-instance.example.com"
+      BAMBUDDY_URL: "${BAMBUDDY_URL}"
       BAMBUDDY_API_KEY: "${BAMBUDDY_API_KEY}"
-      # Optional, see README "Cover image API"
+
+      # Optional Apple APNs keys (remove this block + secrets volumes to run without Apple push keys)
+      APNS_KEY_PATH: "/secrets/AuthKey.p8"
+      APNS_KEY_ID: "${APNS_KEY_ID:-}"
+      APNS_SANDBOX_KEY_PATH: "/secrets/AuthKey-Sandbox.p8"
+      APNS_SANDBOX_KEY_ID: "${APNS_SANDBOX_KEY_ID:-}"
+      APNS_TEAM_ID: "${APNS_TEAM_ID:-}"
+      APNS_BUNDLE_ID: "${APNS_BUNDLE_ID:-com.example.NozzleCast}"
+
+      # Optional tuning & cover APIs (Compose only forwards variables listed here)
+      BAMBUDDY_POLL_INTERVAL_MS: "${BAMBUDDY_POLL_INTERVAL_MS:-15000}"
+      LIVE_ACTIVITY_CORRECTION_INTERVAL_MS: "${LIVE_ACTIVITY_CORRECTION_INTERVAL_MS:-600000}"
+      LIVE_ACTIVITY_CHANNELS: "${LIVE_ACTIVITY_CHANNELS:-false}"
       PRINTER_ACCESS_CODES: "${PRINTER_ACCESS_CODES:-}"
       COVER_API_KEY: "${COVER_API_KEY:-}"
     volumes:
       - ./data:/data
+      # Remove these two mounts when running without Apple APNs keys
       - ./secrets/AuthKey.p8:/secrets/AuthKey.p8:ro
       - ./secrets/AuthKey-Sandbox.p8:/secrets/AuthKey-Sandbox.p8:ro
