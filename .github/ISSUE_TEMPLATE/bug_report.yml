@@ -1,0 +1,66 @@
+name: Bug report
+description: The relay isn't delivering, or is delivering something wrong
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please don't include `RELAY_AUTH_SECRET`, APNs keys, device tokens, your server URL, or any other credentials.
+        For security issues, use [private reporting](https://github.com/hibikipr/nozzlecast-relay/security/advisories/new) instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you see, and what did you expect to see instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start the relay with ...
+        2. Register ...
+        3. Trigger ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - iOS Live Activities (APNs)
+        - Alert push to iOS
+        - Android UnifiedPush
+        - ntfy
+        - Bambuddy polling / enrichment
+        - Cover images
+        - Registration / auth
+        - Docker / deployment
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: relay-version
+    attributes:
+      label: Relay version
+      description: Image tag or git commit
+      placeholder: "main @ 7a1ab55"
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Client app and version
+      placeholder: "NozzleCast iOS 2.0.0, or NozzleCast Android 1.0.0"
+  - type: input
+    id: bambuddy-version
+    attributes:
+      label: Bambuddy version
+      description: Shown in Bambuddy's web UI
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relay logs
+      description: Relevant log lines. Please redact hostnames, tokens, and keys.
+      render: shell

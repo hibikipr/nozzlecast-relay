@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/hibikipr/nozzlecast-relay/security/advisories/new
+    about: Please report security issues privately.
+  - name: NozzleCast iOS app issues
+    url: https://github.com/hibikipr/NozzleCast/issues
+    about: Problems inside the iOS app belong in its own repo.
+  - name: NozzleCast Android app issues
+    url: https://github.com/hibikipr/nozzlecast-android/issues
+    about: Problems inside the Android app belong in its own repo.
+  - name: Bambuddy server issues
+    url: https://github.com/karliky/bambuddy/issues
+    about: Problems with the Bambuddy server itself.

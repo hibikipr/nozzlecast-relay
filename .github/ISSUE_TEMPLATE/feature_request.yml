@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest something the relay should do
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The relay is deliberately small and built for a Bambuddy plus NozzleCast setup. Requests that add config surface for other setups are likely to be declined.
+        See [CONTRIBUTING.md](https://github.com/hibikipr/nozzlecast-relay/blob/main/CONTRIBUTING.md) and [ARCHITECTURE.md](https://github.com/hibikipr/nozzlecast-relay/blob/main/ARCHITECTURE.md).
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe what you're trying to do and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Workarounds or alternatives you've tried
