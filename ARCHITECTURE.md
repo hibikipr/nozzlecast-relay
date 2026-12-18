@@ -57,7 +57,7 @@ Single Node.js service (`nozzlecast-relay`), one process:
 | `activityTokenStore.js` | Per-printer store of per-activity tokens and iOS 18+ broadcast channels (`activity-tokens.json`). |
 | `wakeRetryPolicy.js` | Tracks exponential-backoff background wake retries (1–32 min, max 6 attempts/print) when devices haven't yet posted `/register-activity`. |
 | `liveActivityChannels.js` | APNs Broadcast Channel creation, publishing, and orphan cleanup (`LIVE_ACTIVITY_CHANNELS=true`). |
-| `alertForwarder.js` | Ingests Bambuddy webhooks, downsizes photos to disk (`alert-photos/`), filters per-device mutes (`alerts.json`), serves polling feed (`alert-feed.json`), forwards APNs/UnifiedPush alerts, and catches up missed alerts via Bambuddy logs. |
+| `alertForwarder.js` | Ingests Bambuddy webhooks, downsizes photos to disk (`alert-photos/`), filters per-device mutes (`alerts.json`), serves polling feed (`alert-feed.json`), drops the "MQTT command verification failed" alert (HMS 0500-0500-0001-0007) for a printer whose Bambuddy status doesn't report `developer_mode` true (fails open when the printer or status can't be looked up), forwards APNs/UnifiedPush alerts, and catches up missed alerts via Bambuddy logs. |
 | `bambuddyPoller.js` | Polls Bambuddy's own API for printer state transitions. |
 | `printerStateClassifier.js` | Pure `gcode_state` transition → event classification (`start`/`pause`/`resume`/`finish`/`failed`/`disconnected`). |
 | `hmsIssueDebouncer.js` | Debounces Bambuddy's flaky `hms_errors` presence across polls. |
