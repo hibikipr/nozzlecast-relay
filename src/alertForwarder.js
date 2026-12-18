@@ -45,6 +45,15 @@ function truncated(text, max) {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
+// The alert a Bambu printer raises for a command it refused because Developer LAN mode is off
+// (HMS 0500-0500-0001-0007). Bambuddy sends it as an ordinary alert on every refused command.
+function isMQTTCommandVerificationAlert(title, message) {
+  const text = `${title}\n${message}`.toLowerCase();
+  return text.includes('mqtt command verification failed')
+    || text.includes('0500-0500-0001-0007')
+    || text.includes('0500050000010007');
+}
+
 function imageContentType(buffer) {
   if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
   return 'image/jpeg';
@@ -188,12 +197,35 @@ class AlertForwarder {
     this.state.webhookSeenAt = new Date(this.now()).toISOString();
     if (firstSeen) await this.save();
 
+    // The printer is refusing commands because Developer LAN mode is off: nothing to act on from
+    // a push, and it repeats on every command. Dropped here, before the feed and every device.
+    if (await this.isLANModeRefusal(title, message, body.printer)) return 0;
+
     const photoID = typeof body.image === 'string' ? await this.storePhoto(body.image) : null;
     const alert = { title, message, event: body.event ?? null, printer: body.printer ?? null, photoID };
     await this.record(alert);
     const sent = await this.forward(alert);
     if (this.state.providerId === null && this.bambuddyClient) this.learnProviderSoon(title, message);
     return sent;
+  }
+
+  // True for the command-verification alert from a printer that Bambuddy doesn't report as having
+  // Developer LAN mode on (off, or not reported: a refusal is itself the evidence it's off). A
+  // printer reporting it on keeps the alert, and so does any case the relay can't check -- no
+  // Bambuddy client, an unknown printer, a failed lookup -- since a real alert must not vanish.
+  async isLANModeRefusal(title, message, printerName) {
+    if (!isMQTTCommandVerificationAlert(title, message) || !this.bambuddyClient) return false;
+    if (typeof printerName !== 'string' || printerName === '') return false;
+    try {
+      const printers = await this.bambuddyClient.printers();
+      const match = (Array.isArray(printers) ? printers : []).find((printer) => printer.name === printerName);
+      if (!match) return false;
+      const status = await this.bambuddyClient.status(match.id);
+      return status?.developer_mode !== true;
+    } catch (error) {
+      console.error('Could not check Developer LAN mode for an alert:', error.message);
+      return false;
+    }
   }
 
   // The app mutes the text it was shown, which is the truncated one for a very long alert.

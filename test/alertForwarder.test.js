@@ -336,3 +336,33 @@ test('UnifiedPush forwards alerts without APNs, respects per-device mutes, and p
   assert.equal(sent[0].payload.timeSensitive, true);
   assert.equal(sent[0].payload.printer, 'Sam P1S');
 });
+
+function fakeBambuddy({ developerMode, printers = [{ id: 7, name: 'Sam P1S' }], fail = false }) {
+  return {
+    printers: async () => { if (fail) throw new Error('down'); return printers; },
+    status: async () => ({ developer_mode: developerMode }),
+  };
+}
+
+async function sendMQTTAlert(bambuddyClient, printer = 'Sam P1S') {
+  const apns = fakeApns();
+  const { forwarder } = await freshForwarder({ deviceTokenStore: fakeDevices(['phone']), apnsClients: apns.clients, bambuddyClient });
+  const sent = await forwarder.receive({ title: MQTT_TITLE, message: MQTT_BODY, event: 'printer_error', printer });
+  return { sent, apns, forwarder };
+}
+
+test('the command-verification alert is dropped when the printer is off or unreported for Developer LAN mode', async () => {
+  for (const developerMode of [false, null, undefined]) {
+    const { sent, apns, forwarder } = await sendMQTTAlert(fakeBambuddy({ developerMode }));
+    assert.equal(sent, 0);
+    assert.equal(apns.sent.length, 0);
+    assert.equal(forwarder.feed.items.length, 0);
+  }
+});
+
+test('the command-verification alert still goes out when Developer LAN mode is on or can not be checked', async () => {
+  assert.equal((await sendMQTTAlert(fakeBambuddy({ developerMode: true }))).sent, 1);
+  assert.equal((await sendMQTTAlert(fakeBambuddy({ developerMode: false, fail: true }))).sent, 1);
+  assert.equal((await sendMQTTAlert(fakeBambuddy({ developerMode: false }), 'Other')).sent, 1);
+  assert.equal((await sendMQTTAlert(null)).sent, 1);
+});
