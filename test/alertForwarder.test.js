@@ -62,6 +62,15 @@ test('a routine alert is active, not time-sensitive', async () => {
   assert.equal(apns.sent[0].payload.aps['interruption-level'], 'active');
 });
 
+test('a planned pause (Bambuddy 1.4.1 print_paused) is active, not time-sensitive', async () => {
+  const apns = fakeApns();
+  const { forwarder } = await freshForwarder({ deviceTokenStore: fakeDevices(['phone']), apnsClients: apns.clients });
+  await forwarder.receive({ title: 'Print Paused', message: 'Vic H2C', event: 'print_paused' });
+  assert.equal(apns.sent.length, 1);
+  assert.equal(apns.sent[0].payload.aps['interruption-level'], 'active');
+  assert.equal(apns.sent[0].payload.nozzlecast.event, 'print_paused');
+});
+
 test("the webhook's photo is kept for the extension to fetch", async () => {
   const apns = fakeApns();
   const { forwarder } = await freshForwarder({ deviceTokenStore: fakeDevices(['phone']), apnsClients: apns.clients });
