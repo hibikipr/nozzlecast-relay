@@ -740,7 +740,8 @@ When Bambuddy's Webhook provider posts to `POST /bambuddy/alerts`:
   rule (or truncated `1500`-char body) appears in `alerts.json`'s `mutes[token]` is skipped before
   dispatch. Time-sensitive events (`print_failed`, `printer_error`, `ai_failure_detection`,
   `plate_not_empty`, `printer_offline`) set `interruption-level: time-sensitive` on APNs and
-  `timeSensitive: true` on UnifiedPush / `/alerts`.
+  `timeSensitive: true` on UnifiedPush / `/alerts`. `print_paused` (Bambuddy 1.4.1: a planned or manual pause,
+  previously raised as `printer_error`) is deliberately not in that set.
 - Every 5 minutes (`CATCH_UP_INTERVAL_MS`), `AlertForwarder` queries Bambuddy's notification logs
   (requires `notifications:read`) to replay any failed deliveries to the learned webhook provider
   while the relay was offline (without photos, since Bambuddy logs do not retain image payloads).
