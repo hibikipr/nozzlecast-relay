@@ -57,7 +57,7 @@ Single Node.js service (`nozzlecast-relay`), one process:
 | `activityTokenStore.js` | Per-printer store of per-activity tokens and iOS 18+ broadcast channels (`activity-tokens.json`). |
 | `wakeRetryPolicy.js` | Tracks exponential-backoff background wake retries (1–32 min, max 6 attempts/print) when devices haven't yet posted `/register-activity`. |
 | `liveActivityChannels.js` | APNs Broadcast Channel creation, publishing, and orphan cleanup (`LIVE_ACTIVITY_CHANNELS=true`). |
-| `alertForwarder.js` | Ingests Bambuddy webhooks, downsizes photos to disk (`alert-photos/`), filters per-device mutes (`alerts.json`), serves polling feed (`alert-feed.json`), forwards APNs/UnifiedPush alerts, and catches up missed alerts via Bambuddy logs. |
+| `alertForwarder.js` | Ingests Bambuddy webhooks, downsizes photos to disk (`alert-photos/`), filters per-device mutes (`alerts.json`), serves polling feed (`alert-feed.json`), drops the "MQTT command verification failed" alert (HMS 0500-0500-0001-0007) for a printer whose Bambuddy status doesn't report `developer_mode` true (fails open when the printer or status can't be looked up), forwards APNs/UnifiedPush alerts, and catches up missed alerts via Bambuddy logs. |
 | `bambuddyPoller.js` | Polls Bambuddy's own API for printer state transitions. |
 | `printerStateClassifier.js` | Pure `gcode_state` transition → event classification (`start`/`pause`/`resume`/`finish`/`failed`/`disconnected`). |
 | `hmsIssueDebouncer.js` | Debounces Bambuddy's flaky `hms_errors` presence across polls. |
@@ -740,7 +740,8 @@ When Bambuddy's Webhook provider posts to `POST /bambuddy/alerts`:
   rule (or truncated `1500`-char body) appears in `alerts.json`'s `mutes[token]` is skipped before
   dispatch. Time-sensitive events (`print_failed`, `printer_error`, `ai_failure_detection`,
   `plate_not_empty`, `printer_offline`) set `interruption-level: time-sensitive` on APNs and
-  `timeSensitive: true` on UnifiedPush / `/alerts`.
+  `timeSensitive: true` on UnifiedPush / `/alerts`. `print_paused` (Bambuddy 1.4.1: a planned or manual pause,
+  previously raised as `printer_error`) is deliberately not in that set.
 - Every 5 minutes (`CATCH_UP_INTERVAL_MS`), `AlertForwarder` queries Bambuddy's notification logs
   (requires `notifications:read`) to replay any failed deliveries to the learned webhook provider
   while the relay was offline (without photos, since Bambuddy logs do not retain image payloads).

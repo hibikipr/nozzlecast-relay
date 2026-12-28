@@ -302,3 +302,28 @@ test('without a store, covers stay in memory only', async () => {
   const service = new PrinterCoverService({ bambuddyClient: fakeBambuddy() });
   assert.equal((await service.cover(H2C)).source, 'bambuddy');
 });
+
+test('a non-Bambu printer never gets the FTPS fallback, even with an access code and IP', async () => {
+  for (const provider of ['klipper', 'mainsail', 'fluidd', 'prusalink', 'prusaconnect', 'elegoo_sdcp', 'octoprint']) {
+    let downloads = 0;
+    const printer = { ...H2C, provider };
+    const service = new PrinterCoverService({
+      bambuddyClient: fakeBambuddy({ cover: bambuddyHasNone }), accessCodes: parseAccessCodes('Vic H2C:c'),
+      downloadFile: async () => { downloads += 1; },
+    });
+    await assert.rejects(service.cover(printer), (error) => error instanceof CoverUnavailableError && error.message.includes(provider));
+    assert.equal(downloads, 0, provider);
+  }
+});
+
+test('a printer with provider "bambu" or no provider still falls back to FTPS', async () => {
+  for (const provider of ['bambu', undefined]) {
+    let downloads = 0;
+    const service = new PrinterCoverService({
+      bambuddyClient: fakeBambuddy({ cover: bambuddyHasNone }), accessCodes: parseAccessCodes('Vic H2C:c'),
+      downloadFile: async () => { downloads += 1; return null; },
+    });
+    await assert.rejects(service.cover({ ...H2C, provider }), CoverUnavailableError);
+    assert.equal(downloads, 1);
+  }
+});

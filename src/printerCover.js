@@ -197,6 +197,12 @@ class PrinterCoverService {
     }
 
     const noCover = `Bambuddy has no cover for "${status.subtask_name}" (${bambuddyFailure})`;
+    // The FTPS read is Bambu-only (implicit FTPS on 990, user bblp, a Bambu access code). PrintBuddy
+    // servers list Klipper, Prusa, Elegoo and OctoPrint printers with a `provider` field; a missing
+    // one (plain Bambuddy) means Bambu.
+    if (printer.provider && printer.provider !== 'bambu') {
+      throw new CoverUnavailableError(`${noCover}, and a "${printer.provider}" printer can't be read over FTPS`);
+    }
     const accessCode = this.accessCodeFor(printer);
     if (!accessCode) throw new CoverUnavailableError(`${noCover}, and no access code is configured to read it from the printer`);
     if (!printer.ip_address) throw new CoverUnavailableError(`${noCover}, and Bambuddy lists no IP address for the printer`);
