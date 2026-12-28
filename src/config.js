@@ -29,6 +29,17 @@ function loadConfig(env = process.env) {
   }
   const apnsEnabled = apnsSet.length === APNS_VARS.length;
 
+  const hasControlUrl = Boolean(env.CONTROL_BRIDGE_URL);
+  const hasControlSecret = Boolean(env.CONTROL_BRIDGE_SECRET);
+  if (hasControlUrl !== hasControlSecret) {
+    const missingControl = hasControlUrl ? 'CONTROL_BRIDGE_SECRET' : 'CONTROL_BRIDGE_URL';
+    throw new Error(`Printer control bridge is configured only in part: missing ${missingControl}. Set both CONTROL_BRIDGE_URL and CONTROL_BRIDGE_SECRET, or neither.`);
+  }
+  const controlBridgeUrl = hasControlUrl ? env.CONTROL_BRIDGE_URL.replace(/\/$/, '') : null;
+  if (controlBridgeUrl && !/^https?:\/\//i.test(controlBridgeUrl)) {
+    throw new Error('CONTROL_BRIDGE_URL must start with http:// or https://');
+  }
+
   return {
     relayAuthSecret: env.RELAY_AUTH_SECRET,
     apnsEnabled,
@@ -73,6 +84,11 @@ function loadConfig(env = process.env) {
     // Optional second key for GET /cover only, so a dashboard or display can show covers without
     // holding RELAY_AUTH_SECRET, which also registers push tokens.
     coverApiKey: env.COVER_API_KEY || null,
+    // Optional: HTTP control bridge sidecar (see control-sidecar/) so pause/resume/stop work
+    // while keeping printers in Bambu Cloud mode (no Developer LAN mode required).
+    controlBridgeUrl,
+    controlBridgeSecret: hasControlSecret ? env.CONTROL_BRIDGE_SECRET : null,
+    controlBridgeTimeoutMs: Number(env.CONTROL_BRIDGE_TIMEOUT_MS) || 45000,
     dataDir: env.DATA_DIR || '/data',
   };
 }

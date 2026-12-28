@@ -86,3 +86,35 @@ test('loadConfig refuses Apple push keys set only in part', () => {
   const { APNS_SANDBOX_KEY_ID, APNS_TEAM_ID, ...partial } = FULL_ENV;
   assert.throws(() => loadConfig(partial), /missing APNS_SANDBOX_KEY_ID, APNS_TEAM_ID/);
 });
+
+test('control bridge settings are optional and normalized', () => {
+  const defaults = loadConfig(FULL_ENV);
+  assert.equal(defaults.controlBridgeUrl, null);
+  assert.equal(defaults.controlBridgeSecret, null);
+  assert.equal(defaults.controlBridgeTimeoutMs, 45000);
+
+  const configured = loadConfig({
+    ...FULL_ENV,
+    CONTROL_BRIDGE_URL: 'http://tower.local:3004/',
+    CONTROL_BRIDGE_SECRET: 'bridge-secret',
+    CONTROL_BRIDGE_TIMEOUT_MS: '60000',
+  });
+  assert.equal(configured.controlBridgeUrl, 'http://tower.local:3004');
+  assert.equal(configured.controlBridgeSecret, 'bridge-secret');
+  assert.equal(configured.controlBridgeTimeoutMs, 60000);
+});
+
+test('loadConfig refuses partial or invalid control bridge settings', () => {
+  assert.throws(
+    () => loadConfig({ ...FULL_ENV, CONTROL_BRIDGE_URL: 'http://tower.local:3004' }),
+    /missing CONTROL_BRIDGE_SECRET/,
+  );
+  assert.throws(
+    () => loadConfig({ ...FULL_ENV, CONTROL_BRIDGE_SECRET: 'bridge-secret' }),
+    /missing CONTROL_BRIDGE_URL/,
+  );
+  assert.throws(
+    () => loadConfig({ ...FULL_ENV, CONTROL_BRIDGE_URL: 'ftp://tower.local:3004', CONTROL_BRIDGE_SECRET: 's' }),
+    /must start with http:\/\/ or https:\/\//,
+  );
+});

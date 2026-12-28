@@ -258,6 +258,7 @@ test('a store write that fails answers 500 instead of escaping as an unhandled r
 // the printer; the route's own job is auth, lookup, rendering and caching headers.
 const sharp = require('sharp');
 const { CoverUnavailableError } = require('../src/printerCover');
+const { PrinterNotFoundError, ControlBridgeError } = require('../src/printerControl');
 
 async function coverApp({ cover, coverApiKey = null } = {}) {
   const png = await sharp({ create: { width: 400, height: 400, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } } }).png().toBuffer();
@@ -501,4 +502,62 @@ test('POST and DELETE /unifiedpush/register authenticate, validate, and manage e
     503,
   );
   assert.equal((await auth(request(noUpApp).delete('/unifiedpush/register')).send({ deviceKey: 'd1' })).status, 503);
+});
+
+test('GET /control/status and POST /control/:printerID/:action validate and forward', async () => {
+  const unconfiguredApp = createServer({ tokenStore: await freshStore(), authSecret: 'secret123' });
+  const auth = (req) => req.set('Authorization', 'Bearer secret123');
+
+  assert.equal((await request(unconfiguredApp).get('/control/status')).status, 401);
+  assert.deepEqual(
+    (await auth(request(unconfiguredApp).get('/control/status'))).body,
+    { enabled: false, reachable: false, actions: [], printers: [] },
+  );
+  assert.equal((await auth(request(unconfiguredApp).post('/control/vich2c/pause'))).status, 503);
+
+  const calls = [];
+  let nextError = null;
+  const controlService = {
+    status: async () => ({
+      enabled: true,
+      reachable: true,
+      actions: ['pause', 'resume', 'stop'],
+      printers: [{ id: 'vich2c', name: 'Vic H2C', serial: '0948CA541200999' }],
+    }),
+    sendCommand: async (printerID, action) => {
+      calls.push([printerID, action]);
+      if (nextError) throw nextError;
+      return { ok: true, action, printer: 'Vic H2C' };
+    },
+  };
+  const app = createServer({ tokenStore: await freshStore(), authSecret: 'secret123', controlService });
+
+  assert.equal((await request(app).post('/control/vich2c/pause')).status, 401);
+  assert.deepEqual(
+    (await auth(request(app).get('/control/status'))).body,
+    {
+      enabled: true,
+      reachable: true,
+      actions: ['pause', 'resume', 'stop'],
+      printers: [{ id: 'vich2c', name: 'Vic H2C', serial: '0948CA541200999' }],
+    },
+  );
+  assert.equal((await auth(request(app).post('/control/vich2c/home'))).status, 400);
+
+  const ok = await auth(request(app).post('/control/vich2c/pause'));
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.body, { ok: true, action: 'pause', printer: 'Vic H2C' });
+  assert.deepEqual(calls, [['vich2c', 'pause']]);
+
+  nextError = new PrinterNotFoundError('no such printer');
+  assert.equal((await auth(request(app).post('/control/missing/pause'))).status, 404);
+
+  nextError = new ControlBridgeError(409, 'Printer is not printing');
+  assert.equal((await auth(request(app).post('/control/vich2c/pause'))).status, 409);
+
+  nextError = new ControlBridgeError(504, 'Control bridge timed out');
+  assert.equal((await auth(request(app).post('/control/vich2c/stop'))).status, 504);
+
+  nextError = new ControlBridgeError(502, 'Control bridge unreachable');
+  assert.equal((await auth(request(app).post('/control/vich2c/resume'))).status, 502);
 });

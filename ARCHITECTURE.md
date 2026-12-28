@@ -854,6 +854,24 @@ routine/calibration counting toward progress% before per-layer printing begins (
 progress range) but there's no meaningful way to unit test the script's live-APNs behavior — same
 reasoning as every other real-device-only path in this document.
 
+## Optional printer control bridge (`src/printerControl.js`, `control-sidecar/`)
+
+On current Bambu firmware with Authorization Control enabled, unsigned local MQTT writes from
+Bambuddy fail unless Developer LAN mode is turned on (which disconnects Bambu Cloud / Bambu Handy).
+When `CONTROL_BRIDGE_URL` and `CONTROL_BRIDGE_SECRET` are configured (all-or-none), the relay
+exposes:
+
+- `GET /control/status` — calls the bridge's `GET /printers` (cached briefly for 30s), matches
+  returned serial numbers against Bambuddy's printer list, and reports `{ enabled, reachable, actions, printers }`.
+  Unreachable bridges fail closed to `{ enabled: true, reachable: false, actions: [], printers: [] }`.
+- `POST /control/:printerID/:action` (`pause | resume | stop`) — resolves `:printerID` (normalized
+  name or serial) via Bambuddy to its `serial_number`, forwards `POST /printers/:serial/:action`
+  to the sidecar, and preserves `400`/`404`/`409`/`502`/`504` status codes.
+
+Because Bambu Lab only distributes `libbambu_networking.so` for Linux `x86_64`, the optional
+`control-sidecar/` runs separately on an `x86_64` host (e.g. Tower alongside Bambuddy's slicer
+sidecars) while `nozzlecast-relay` remains on an ARM Raspberry Pi.
+
 ## Known limitations / open items
 
 - Running both trigger sources simultaneously isn't guarded against — fine since this deploy runs

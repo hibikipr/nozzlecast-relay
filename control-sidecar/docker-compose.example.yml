@@ -1,0 +1,38 @@
+# Optional Bambu Cloud-compatible printer control sidecar for Tower (Linux x86_64).
+# Sits on port 3004 to avoid Bambuddy (3000/3002), bambu-studio-api (3001), and orca-slicer-api (3003).
+#
+# Usage:
+#   cp .env.example .env
+#   # Fill in CONTROL_BRIDGE_SECRET and seed ./data/bambu-studio (see README.md)
+#   docker compose up -d --build
+
+services:
+  bambu-control-sidecar:
+    build:
+      context: .
+      args:
+        BAMBU_HEADLESS_REPO: ${BAMBU_HEADLESS_REPO:-https://github.com/danielyaa5/bambu-headless.git}
+        BAMBU_HEADLESS_REF: ${BAMBU_HEADLESS_REF:-main}
+    container_name: bambu-control-sidecar
+    platform: linux/amd64
+    restart: unless-stopped
+    ports:
+      - "${CONTROL_SIDECAR_PORT:-3004}:3004"
+    volumes:
+      # Mount your seeded Bambu Studio config & downloaded plugins directory
+      # (must contain plugins/libbambu_networking.so and BambuStudio.conf with access codes).
+      - ${BAMBU_STUDIO_CONFIG_DIR:-./data/bambu-studio}:/root/.config/BambuStudio
+    environment:
+      NODE_ENV: production
+      PORT: "3004"
+      CONTROL_BRIDGE_SECRET: "${CONTROL_BRIDGE_SECRET}"
+      CONTROL_COMMAND_TIMEOUT_MS: "${CONTROL_COMMAND_TIMEOUT_MS:-45000}"
+      PRINTER_SERIALS: "${PRINTER_SERIALS:-}"
+      BAMBU_HEADLESS_BIN: "${BAMBU_HEADLESS_BIN:-python3}"
+      BAMBU_HEADLESS_ARGS: "${BAMBU_HEADLESS_ARGS:-/opt/bambu-headless/bambu.py}"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3004/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

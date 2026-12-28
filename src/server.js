@@ -6,6 +6,7 @@ const { CoverUnavailableError } = require('./printerCover');
 const { renderCover, parseRenderOptions, InvalidRenderOptions } = require('./coverRender');
 const { isValidEndpoint } = require('./unifiedPushStore');
 const { isValidP256dh, isValidAuthSecret } = require('./webPushCrypto');
+const { SUPPORTED_CONTROL_ACTIONS, PrinterNotFoundError, ControlBridgeError } = require('./printerControl');
 
 // Constant-time comparison, so response timing can't be used to guess the secret byte by byte.
 // timingSafeEqual needs equal-length inputs, so both sides are zero-padded to the longer one and
@@ -58,11 +59,19 @@ function handleAsync(route, handler) {
   };
 }
 
-function createServer({ tokenStore, deviceTokenStore, activityTokenStore, unifiedPushStore = null, authSecret, coverService = null, archiveCoverService = null, alertForwarder = null, coverApiKey = null }) {
+function createServer({
+  tokenStore, deviceTokenStore, activityTokenStore, unifiedPushStore = null, authSecret, coverService = null, archiveCoverService = null, alertForwarder = null, coverApiKey = null, controlService = null,
+}) {
   const app = express();
   const unifiedPushRateLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const controlRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 60,
     standardHeaders: true,
     legacyHeaders: false,
   });
@@ -90,6 +99,39 @@ function createServer({ tokenStore, deviceTokenStore, activityTokenStore, unifie
     // pushes: false on a relay without Apple push keys, where the app fetches GET /alerts instead.
     res.status(200).json({ active: Boolean(alertForwarder?.isActive()), pushes: Boolean(alertForwarder?.pushesEnabled()) });
   });
+
+  // Whether the optional printer-control bridge (e.g. Tower running bambu-control-sidecar) is
+  // configured and reachable, plus the actions and printers it supports.
+  app.get('/control/status', requireAuth(authSecret), handleAsync('/control/status', async (req, res) => {
+    if (!controlService) {
+      return res.status(200).json({ enabled: false, reachable: false, actions: [], printers: [] });
+    }
+    res.status(200).json(await controlService.status());
+  }));
+
+  // Forwards pause, resume, or stop to the configured control bridge so Bambu Cloud / Handy
+  // stay active without Developer LAN mode.
+  app.post('/control/:printerID/:action', controlRateLimiter, requireAuth(authSecret), handleAsync('/control', async (req, res) => {
+    const action = String(req.params.action || '').toLowerCase();
+    if (!SUPPORTED_CONTROL_ACTIONS.includes(action)) {
+      return res.status(400).json({ error: 'unsupported action: require pause, resume, or stop' });
+    }
+    if (!controlService) {
+      return res.status(503).json({ error: 'printer control is not set up on this relay' });
+    }
+    try {
+      const result = await controlService.sendCommand(req.params.printerID, action);
+      return res.status(200).json(result);
+    } catch (error) {
+      if (error instanceof PrinterNotFoundError) {
+        return res.status(404).json({ error: error.message });
+      }
+      if (error instanceof ControlBridgeError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      throw error;
+    }
+  }));
 
   // The alerts received after `after` (a feed id), minus the ones `device` muted (the key it
   // mutes under in PUT /muted-alerts). Without `after`, no items: only the id to continue from.

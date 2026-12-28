@@ -13,6 +13,7 @@ const { downscaleCover } = require('./imageDownscale');
 const { resolveCoverImage, settleWithin, TIMED_OUT, MAX_COVER_IMAGE_ATTEMPTS, COVER_WAIT_MS } = require('./coverImageCache');
 const { createServer } = require('./server');
 const { PrinterCoverService, PrinterCoverStore, CoverUnavailableError } = require('./printerCover');
+const { PrinterControlService } = require('./printerControl');
 const { ArchiveCoverStore, ArchiveCoverService } = require('./archiveCovers');
 const { AlertForwarder } = require('./alertForwarder');
 const { BambuddyPoller } = require('./bambuddyPoller');
@@ -763,8 +764,20 @@ async function main() {
   await alertForwarder.load();
   alertForwarder.startCatchUp();
 
+  const controlService = config.controlBridgeUrl
+    ? new PrinterControlService({
+      bambuddyClient,
+      bridgeUrl: config.controlBridgeUrl,
+      bridgeSecret: config.controlBridgeSecret,
+      timeoutMs: config.controlBridgeTimeoutMs,
+    })
+    : null;
+  if (controlService) {
+    console.log(`Printer control bridge enabled at ${config.controlBridgeUrl}`);
+  }
+
   const app = createServer({
-    tokenStore, deviceTokenStore, activityTokenStore, unifiedPushStore, authSecret: config.relayAuthSecret, coverService, archiveCoverService, alertForwarder, coverApiKey: config.coverApiKey,
+    tokenStore, deviceTokenStore, activityTokenStore, unifiedPushStore, authSecret: config.relayAuthSecret, coverService, archiveCoverService, alertForwarder, coverApiKey: config.coverApiKey, controlService,
   });
   if (config.printerAccessCodes.size > 0) {
     console.log(`Covers Bambuddy can't find are read from the printer for ${config.printerAccessCodes.size} configured access code(s)`);

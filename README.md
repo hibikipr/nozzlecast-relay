@@ -18,6 +18,10 @@ your [Bambuddy](https://github.com/karliky/bambuddy) server for printer state tr
   raw `RGB565` for microcontrollers) via `GET /cover/:printerID` (Bambuddy first, with implicit
   FTPS fallback off the printer for HTTPS-dispatched prints or `/` job names) and persists per-print
   history thumbnails via `GET /cover/archive/:archiveId`.
+- **Optional printer control bridge** — forwards `pause`, `resume`, and `stop`
+  (`POST /control/:printerID/:action`) to an optional `x86_64` control sidecar
+  ([`control-sidecar/`](control-sidecar/)) so printers can stay in Bambu Cloud mode (keeping Bambu
+  Handy active without Developer LAN mode).
 
 > **REST API Documentation:** Full endpoint schemas, headers, error codes, and `curl` examples live
 > in the **[nozzlecast-relay Wiki](https://github.com/hibikipr/nozzlecast-relay/wiki)** (mirrored
@@ -44,11 +48,17 @@ your [Bambuddy](https://github.com/karliky/bambuddy) server for printer state tr
 | `LIVE_ACTIVITY_CHANNELS` | No | `false` | `true` enables iOS 18+ APNs broadcast channels for Live Activities (requires Broadcast capability on the App ID) |
 | `PRINTER_ACCESS_CODES` | No | — | Comma-separated `<serial or name>:<LAN access code>` pairs so the relay can extract plate renders over FTPS (port 990) when Bambuddy has none |
 | `COVER_API_KEY` | No | — | Read-only secondary secret accepted by `GET /cover/:printerID` and `GET /cover/archive/:archiveId` (for dashboards/displays) |
+| `CONTROL_BRIDGE_URL` | Optional† | — | Base URL of an optional [`control-sidecar/`](control-sidecar/) instance (e.g. `http://tower.local:3004`) |
+| `CONTROL_BRIDGE_SECRET` | Optional† | — | Shared bearer secret (`CONTROL_BRIDGE_SECRET`) for the control sidecar |
+| `CONTROL_BRIDGE_TIMEOUT_MS` | No | `45000` | Per-command timeout (ms) when forwarding to the control sidecar |
 | `DATA_DIR` | No | `/data` | Directory holding JSON token/alert stores, alert photos, and cover caches |
 | `PORT` | No | `3000` | HTTP listen port |
 
 *\* All six `APNS_*` variables are all-or-none: set every one of them for Apple push support, or
 leave all six unset to run APNs-free (startup refuses partial `APNS_*` configuration).*
+
+*† `CONTROL_BRIDGE_URL` and `CONTROL_BRIDGE_SECRET` are all-or-none: set both to enable
+`POST /control/:printerID/:action`, or leave both unset.*
 
 Two separate `.p8` keys are supported (production and sandbox) because production-scoped APNs keys
 can reject sandbox JWTs with `403 BadEnvironmentKeyInToken`.
@@ -126,6 +136,8 @@ in the **[REST API Wiki](https://github.com/hibikipr/nozzlecast-relay/wiki)** (a
 | `GET /alert-photo/:id` | `RELAY_AUTH_SECRET` | Fetch shrunk camera JPEG/PNG snapshot attached to a forwarded alert |
 | `GET /cover/:printerID` | `RELAY_AUTH_SECRET` or `COVER_API_KEY` | Render printer's current/last job cover (`png`, `jpeg`, `rgb565`, `bg=auto`, `view=top`) |
 | `GET /cover/archive/:archiveId` | `RELAY_AUTH_SECRET` or `COVER_API_KEY` | Fetch 256×256 JPEG cover for an archived Bambuddy print |
+| `GET /control/status` | `RELAY_AUTH_SECRET` | Check whether the optional control bridge is enabled, reachable, and which printers/actions it supports |
+| `POST /control/:printerID/:action` | `RELAY_AUTH_SECRET` | Forward `pause`, `resume`, or `stop` to the optional control bridge |
 
 ## Running locally & testing
 
