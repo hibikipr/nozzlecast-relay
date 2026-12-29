@@ -35,6 +35,14 @@ function loadConfig(env = process.env) {
     const missingControl = hasControlUrl ? 'CONTROL_BRIDGE_SECRET' : 'CONTROL_BRIDGE_URL';
     throw new Error(`Printer control bridge is configured only in part: missing ${missingControl}. Set both CONTROL_BRIDGE_URL and CONTROL_BRIDGE_SECRET, or neither.`);
   }
+  // Which actions /control/status advertises to the apps (which show controls as soon as it lists
+  // them). Empty until the operator has proven the bridge on a real print.
+  const controlBridgeActions = [...new Set(String(env.CONTROL_BRIDGE_ACTIONS || '').split(',')
+    .map((a) => a.trim().toLowerCase()).filter(Boolean))];
+  const unknownActions = controlBridgeActions.filter((a) => !['pause', 'resume', 'stop'].includes(a));
+  if (unknownActions.length) {
+    throw new Error(`CONTROL_BRIDGE_ACTIONS has unsupported action(s): ${unknownActions.join(', ')}. Use pause, resume, stop.`);
+  }
   const controlBridgeUrl = hasControlUrl ? env.CONTROL_BRIDGE_URL.replace(/\/$/, '') : null;
   if (controlBridgeUrl && !/^https?:\/\//i.test(controlBridgeUrl)) {
     throw new Error('CONTROL_BRIDGE_URL must start with http:// or https://');
@@ -88,7 +96,8 @@ function loadConfig(env = process.env) {
     // while keeping printers in Bambu Cloud mode (no Developer LAN mode required).
     controlBridgeUrl,
     controlBridgeSecret: hasControlSecret ? env.CONTROL_BRIDGE_SECRET : null,
-    controlBridgeTimeoutMs: Number(env.CONTROL_BRIDGE_TIMEOUT_MS) || 170000,
+    controlBridgeActions,
+    controlBridgeTimeoutMs: Number(env.CONTROL_BRIDGE_TIMEOUT_MS) || 52000,
     dataDir: env.DATA_DIR || '/data',
   };
 }

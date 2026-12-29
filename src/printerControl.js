@@ -2,7 +2,7 @@ const { normalizedID } = require('./parsing');
 
 const SUPPORTED_CONTROL_ACTIONS = ['pause', 'resume', 'stop'];
 const PRESERVED_BRIDGE_STATUSES = new Set([400, 404, 409, 502, 504]);
-const DEFAULT_CONTROL_TIMEOUT_MS = 170000;
+const DEFAULT_CONTROL_TIMEOUT_MS = 52000;
 const DEFAULT_STATUS_CACHE_TTL_MS = 30000;
 
 class PrinterNotFoundError extends Error {
@@ -29,6 +29,7 @@ class PrinterControlService {
     timeoutMs = DEFAULT_CONTROL_TIMEOUT_MS,
     statusCacheTtlMs = DEFAULT_STATUS_CACHE_TTL_MS,
     now = Date.now,
+    advertisedActions = SUPPORTED_CONTROL_ACTIONS,
   }) {
     this.bambuddyClient = bambuddyClient;
     this.bridgeUrl = bridgeUrl.replace(/\/$/, '');
@@ -37,6 +38,7 @@ class PrinterControlService {
     this.timeoutMs = timeoutMs;
     this.statusCacheTtlMs = statusCacheTtlMs;
     this.now = now;
+    this.advertisedActions = new Set(advertisedActions);
     this.cachedBridge = null; // { expiresAt, actions, printers }
     this.loggedUnreachable = false;
   }
@@ -128,7 +130,8 @@ class PrinterControlService {
     return {
       enabled: true,
       reachable: true,
-      actions: bridge.actions,
+      // Only what the operator has enabled: the apps show a control as soon as it is listed.
+      actions: bridge.actions.filter((action) => this.advertisedActions.has(action)),
       printers,
     };
   }

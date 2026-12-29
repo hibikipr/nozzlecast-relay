@@ -158,3 +158,19 @@ test('sendCommand() preserves 409/404/502/504 and maps timeouts and network erro
     (error) => error instanceof ControlBridgeError && error.statusCode === 502,
   );
 });
+
+test('status advertises only the actions the operator enabled, so the apps show nothing until then', async () => {
+  const make = (advertisedActions) => new PrinterControlService({
+    bambuddyClient: { printers: async () => [{ id: 1, name: 'Vic H2C', serial_number: '0948CA541200999' }] },
+    bridgeUrl: 'http://bridge-host.local:3004',
+    bridgeSecret: 'bridge-secret',
+    advertisedActions,
+    fetchImpl: async () => new Response(JSON.stringify({
+      actions: ['pause', 'resume', 'stop'],
+      printers: [{ serial: '0948CA541200999', name: 'x' }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+  });
+  assert.deepEqual((await make([]).status()).actions, []);
+  assert.deepEqual((await make(['pause', 'stop']).status()).actions, ['pause', 'stop']);
+  assert.equal((await make([]).status()).reachable, true);
+});

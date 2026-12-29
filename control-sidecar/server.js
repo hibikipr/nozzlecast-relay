@@ -14,10 +14,12 @@ const SERIAL_PATTERN = /^[A-Za-z0-9_-]{6,32}$/;
 // A LAN address or hostname. Must start and end with an alphanumeric so it can never look like a
 // command-line option when handed to the CLI.
 const HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
-// bambu-headless gives a signed command up to 95 s to be acknowledged and confirmed, so a control
-// call needs a little more than that. The status read before it is quick.
-const DEFAULT_TIMEOUT_MS = 100000;
-const DEFAULT_STATUS_TIMEOUT_MS = 60000;
+// The NozzleCast apps give a control request 55 s, so the relay (52 s) must answer before that, and
+// the sidecar's two CLI calls must fit inside the relay's budget. bambu-headless allows a command up
+// to 95 s to be confirmed; cutting it off earlier is safe, because a timeout after dispatch is
+// reported as "may have been applied, check the printer" and never retried.
+const DEFAULT_TIMEOUT_MS = 35000;
+const DEFAULT_STATUS_TIMEOUT_MS = 15000;
 const DEFAULT_PORT = 3004;
 const DEFAULT_LISTEN_HOST = '127.0.0.1';
 

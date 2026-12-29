@@ -75,10 +75,26 @@ point the relay at the sidecar:
 ```env
 CONTROL_BRIDGE_URL=http://<bind-address>:3004
 CONTROL_BRIDGE_SECRET=<same secret>
+# CONTROL_BRIDGE_ACTIONS is left empty for now: the apps show a control as soon as the relay lists it.
 ```
 
-The relay's `CONTROL_BRIDGE_TIMEOUT_MS` (default 170000) must stay above this sidecar's status plus
-control timeouts (60 s + 100 s by default).
+Then prove it on a print you can afford to lose, by hand, before any app shows a button:
+
+```bash
+R=https://<your-relay>; S=<RELAY_AUTH_SECRET>; P=<printer name or serial>
+curl -s -H "Authorization: Bearer $S" $R/control/status       # reachable: true, "actions": []
+curl -s -X POST -H "Authorization: Bearer $S" $R/control/$P/pause
+curl -s -X POST -H "Authorization: Bearer $S" $R/control/$P/resume
+curl -s -X POST -H "Authorization: Bearer $S" $R/control/$P/stop
+```
+
+Watch the printer after each one. Only when they behave, set `CONTROL_BRIDGE_ACTIONS=pause,resume,stop`
+(or a subset) on the relay and restart it; the apps then show those controls.
+
+The relay's `CONTROL_BRIDGE_TIMEOUT_MS` (default 52000) must stay above this sidecar's status plus
+control timeouts (15 s + 35 s by default) and below the 55 s the NozzleCast apps wait for a control
+request. bambu-headless allows up to 95 s to confirm a command, so a slow confirmation is reported
+as "may have been applied, check the printer" rather than as success or failure.
 
 ## API
 

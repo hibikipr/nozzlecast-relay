@@ -886,8 +886,13 @@ signed task-control commands Bambu Studio sends. Decisions worth knowing:
   a Bambu login. Bumping it is a deliberate change after re-reading that project's diff.
 - **Unconfirmed is not failed.** bambu-headless sends each control once and confirms it from
   telemetry. A timeout or an unconfirmed result after dispatch is reported as "may have been
-  applied; check the printer" and is never retried. Timeouts nest: sidecar status 60s + control
-  100s (the CLI's own limit is 95s) inside the relay's 170s.
+  applied; check the printer" and is never retried. Timeouts nest: sidecar status 15s + control
+  35s inside the relay's 52s, which must stay under the 55s the apps give a control request (the
+  CLI's own limit is 95s, so a slow confirmation is reported as unknown, not as a failure).
+- **Advertised actions are opt-in.** The apps show pause/resume/stop as soon as `/control/status`
+  lists them for a reachable bridge, so the relay lists only `CONTROL_BRIDGE_ACTIONS` (default none).
+  The POST route works regardless, so the operator can prove a command with `curl` before
+  enabling the buttons.
 - **Start is not supported**, only pause, resume and stop.
 - **Not validated here.** bambu-headless's docs report physical pause, resume and cancel on a P1S
   (firmware 01.10.00.00, Studio 02.08.02.61, plugin 02.08.02.54). Nothing in this repo has been run
