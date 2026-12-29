@@ -11,8 +11,15 @@ const ACTION_TO_CLI = {
   stop: 'cancel',
 };
 const SERIAL_PATTERN = /^[A-Za-z0-9_-]{6,32}$/;
-const DEFAULT_TIMEOUT_MS = 45000;
+// A LAN address or hostname. Must start and end with an alphanumeric so it can never look like a
+// command-line option when handed to the CLI.
+const HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
+// bambu-headless gives a signed command up to 95 s to be acknowledged and confirmed, so a control
+// call needs a little more than that. The status read before it is quick.
+const DEFAULT_TIMEOUT_MS = 100000;
+const DEFAULT_STATUS_TIMEOUT_MS = 60000;
 const DEFAULT_PORT = 3004;
+const DEFAULT_LISTEN_HOST = '127.0.0.1';
 
 function secretsMatch(provided, expected) {
   const a = Buffer.from(provided || '');
@@ -53,72 +60,22 @@ function parseJsonFromOutput(stdout) {
   }
 }
 
-function parseConfiguredSerials(raw) {
-  if (!raw) return [];
-  const seen = new Set();
-  const list = [];
-  for (const entry of String(raw).split(',')) {
+// PRINTERS="SERIAL=HOST,SERIAL=HOST": every printer this sidecar may control and the LAN address
+// the CLI must dial for it. bambu-headless does not discover addresses, and each printer has its
+// own, so an entry without a valid host is refused rather than guessed. Throws on a bad entry:
+// a typo here should stop the sidecar from starting, not silently drop a printer.
+function parsePrinters(raw) {
+  const printers = new Map();
+  for (const entry of String(raw || '').split(',')) {
     const trimmed = entry.trim();
     if (!trimmed) continue;
-    const sep = trimmed.indexOf(':');
+    const sep = trimmed.indexOf('=');
     const serial = (sep === -1 ? trimmed : trimmed.slice(0, sep)).trim();
-    const name = (sep === -1 ? '' : trimmed.slice(sep + 1)).trim();
-    if (!SERIAL_PATTERN.test(serial) || seen.has(serial)) continue;
-    seen.add(serial);
-    list.push({ serial, name: name || serial });
-  }
-  return list;
-}
-
-function parsePrintersOutput(stdout) {
-  const trimmed = String(stdout || '').trim();
-  if (!trimmed) return [];
-
-  try {
-    const parsed = parseJsonFromOutput(trimmed);
-    const items = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed?.printers)
-        ? parsed.printers
-        : [];
-    const seen = new Set();
-    const printers = [];
-    for (const item of items) {
-      if (typeof item === 'string') {
-        const serial = item.trim();
-        if (SERIAL_PATTERN.test(serial) && !seen.has(serial)) {
-          seen.add(serial);
-          printers.push({ serial, name: serial });
-        }
-        continue;
-      }
-      if (!item || typeof item !== 'object') continue;
-      const serial = String(item.serial || item.serial_number || item.dev_id || item.id || '').trim();
-      if (!SERIAL_PATTERN.test(serial) || seen.has(serial)) continue;
-      seen.add(serial);
-      const name = String(item.name || item.dev_name || serial).trim() || serial;
-      printers.push({ serial, name });
-    }
-    if (printers.length > 0) return printers;
-  } catch {
-    // Fall through to line-oriented parsing.
-  }
-
-  const seen = new Set();
-  const printers = [];
-  for (const line of trimmed.split(/\r?\n/)) {
-    const clean = line.trim();
-    if (!clean) continue;
-    // Match Bambu-style serial tokens (e.g. 01P00A391200123, 0948CA541200999) or key=value lines.
-    const labeledMatch = clean.match(/serial\s*[:=]\s*([A-Za-z0-9_-]{6,32})/i);
-    const tokenMatch = labeledMatch || clean.match(/\b([0-9]{2}[A-Za-z0-9]{10,20})\b/) || clean.match(/^([A-Za-z0-9_-]{6,32})$/);
-    if (!tokenMatch) continue;
-    const serial = tokenMatch[1];
-    if (!SERIAL_PATTERN.test(serial) || seen.has(serial)) continue;
-    seen.add(serial);
-    const nameMatch = clean.match(/name\s*[:=]\s*([^,;|]+)/i);
-    const name = nameMatch ? nameMatch[1].trim() : serial;
-    printers.push({ serial, name: name || serial });
+    const host = (sep === -1 ? '' : trimmed.slice(sep + 1)).trim();
+    if (!SERIAL_PATTERN.test(serial)) throw new Error(`PRINTERS: invalid serial "${serial}"`);
+    if (!HOST_PATTERN.test(host)) throw new Error(`PRINTERS: ${serial} needs a LAN address or hostname (SERIAL=HOST)`);
+    if (printers.has(serial)) throw new Error(`PRINTERS: ${serial} is listed twice`);
+    printers.set(serial, host);
   }
   return printers;
 }
@@ -196,15 +153,21 @@ function createExecFileRunner({ cliBin, cliBaseArgs, timeoutMs }) {
 function createControlSidecarServer({
   authSecret,
   runCli,
+  printers,
   actions = SUPPORTED_ACTIONS,
   timeoutMs = DEFAULT_TIMEOUT_MS,
-  configuredSerials = [],
+  statusTimeoutMs = DEFAULT_STATUS_TIMEOUT_MS,
 } = {}) {
   if (!authSecret) throw new Error('CONTROL_BRIDGE_SECRET is required');
   if (typeof runCli !== 'function') throw new Error('runCli function is required');
+  if (!(printers instanceof Map) || printers.size === 0) throw new Error('at least one printer (SERIAL=HOST) is required');
 
   const allowedActions = actions.filter((a) => SUPPORTED_ACTIONS.includes(a));
-  const inFlight = new Map();
+  const inFlight = new Set();
+
+  // Every CLI call names its printer explicitly. `--opt=value` keeps a value that begins with "-"
+  // (a job name comes from the printer) from being read as an option.
+  const target = (serial) => [`--host=${printers.get(serial)}`, `--serial=${serial}`];
 
   const handleRequest = async (req, res) => {
     const method = (req.method || 'GET').toUpperCase();
@@ -223,22 +186,10 @@ function createControlSidecarServer({
     }
 
     if (method === 'GET' && pathname === '/printers') {
-      if (configuredSerials.length > 0) {
-        sendJson(res, 200, { actions: allowedActions, printers: configuredSerials });
-        return;
-      }
-      try {
-        const result = await runCli(['printers'], { timeoutMs: Math.min(timeoutMs, 15000) });
-        const printers = parsePrintersOutput(result.stdout);
-        sendJson(res, 200, { actions: allowedActions, printers });
-      } catch (error) {
-        if (error.killed || error.code === 'ETIMEDOUT') {
-          sendJson(res, 504, { error: 'Listing printers timed out' });
-          return;
-        }
-        const detail = sanitizeOutputSnippet(error.stderr || error.stdout || error.message);
-        sendJson(res, 502, { error: detail || 'Failed to list printers from control CLI' });
-      }
+      sendJson(res, 200, {
+        actions: allowedActions,
+        printers: [...printers.keys()].map((serial) => ({ serial, name: serial })),
+      });
       return;
     }
 
@@ -262,14 +213,19 @@ function createControlSidecarServer({
         sendJson(res, 400, { error: `Unsupported action: require one of ${allowedActions.join(', ')}` });
         return;
       }
-      if (inFlight.get(serial)) {
+      if (!printers.has(serial)) {
+        sendJson(res, 404, { error: 'Printer is not configured on this sidecar' });
+        return;
+      }
+      if (inFlight.has(serial)) {
         sendJson(res, 409, { error: 'Another command is already in progress for this printer' });
         return;
       }
 
-      inFlight.set(serial, true);
+      inFlight.add(serial);
+      let dispatched = false;
       try {
-        const statusResult = await runCli(['status', '--serial', serial, '--json'], { timeoutMs });
+        const statusResult = await runCli(['status', ...target(serial), '--json'], { timeoutMs: statusTimeoutMs });
         let statusJson;
         try {
           statusJson = parseJsonFromOutput(statusResult.stdout);
@@ -290,16 +246,26 @@ function createControlSidecarServer({
           return;
         }
 
-        const cliAction = ACTION_TO_CLI[action];
-        await runCli([cliAction, '--serial', serial, '--job', jobName, '--yes'], { timeoutMs });
+        dispatched = true;
+        await runCli([ACTION_TO_CLI[action], ...target(serial), `--job=${jobName}`, '--yes', '--json'], { timeoutMs });
         sendJson(res, 200, { ok: true, serial, action });
       } catch (error) {
         if (error.killed || error.code === 'ETIMEDOUT') {
-          sendJson(res, 504, { error: 'Printer control command timed out' });
+          // Once the command was dispatched, a timeout means "unknown", not "failed": say so, and
+          // never retry for the caller.
+          sendJson(res, 504, {
+            error: dispatched
+              ? 'Timed out waiting for the printer to confirm. The command may have been applied; check the printer before retrying.'
+              : 'Timed out reading printer status',
+          });
           return;
         }
         const detail = sanitizeOutputSnippet(error.stderr || error.stdout || error.message);
-        sendJson(res, 502, { error: detail || 'Printer control command failed' });
+        sendJson(res, 502, {
+          error: dispatched
+            ? `The printer did not confirm the command (it may still have been applied; check the printer before retrying). ${detail}`.trim()
+            : (detail || 'Printer control command failed'),
+        });
       } finally {
         inFlight.delete(serial);
       }
@@ -325,18 +291,30 @@ function main() {
     console.error('Missing required env var: CONTROL_BRIDGE_SECRET');
     process.exit(1);
   }
+  let printers;
+  try {
+    printers = parsePrinters(process.env.PRINTERS);
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
+  }
+  if (printers.size === 0) {
+    console.error('Missing required env var: PRINTERS (SERIAL=HOST[,SERIAL=HOST...])');
+    process.exit(1);
+  }
   const port = Number(process.env.PORT) || DEFAULT_PORT;
+  const listenHost = process.env.LISTEN_HOST || DEFAULT_LISTEN_HOST;
   const timeoutMs = Number(process.env.CONTROL_COMMAND_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS;
+  const statusTimeoutMs = Number(process.env.CONTROL_STATUS_TIMEOUT_MS) || DEFAULT_STATUS_TIMEOUT_MS;
   const cliBin = process.env.BAMBU_HEADLESS_BIN || 'python3';
   const rawArgs = (process.env.BAMBU_HEADLESS_ARGS || '/opt/bambu-headless/bambu.py').trim();
   const cliBaseArgs = rawArgs ? rawArgs.split(/\s+/) : [];
-  const configuredSerials = parseConfiguredSerials(process.env.PRINTER_SERIALS);
 
   const runCli = createExecFileRunner({ cliBin, cliBaseArgs, timeoutMs });
-  const server = createControlSidecarServer({ authSecret, runCli, timeoutMs, configuredSerials });
+  const server = createControlSidecarServer({ authSecret, runCli, printers, timeoutMs, statusTimeoutMs });
 
-  server.listen(port, () => {
-    console.log(`bambu-control-sidecar listening on :${port}`);
+  server.listen(port, listenHost, () => {
+    console.log(`bambu-control-sidecar listening on ${listenHost}:${port} for ${printers.size} printer(s)`);
   });
 
   const shutdown = () => {
@@ -355,8 +333,7 @@ module.exports = {
   SUPPORTED_ACTIONS,
   ACTION_TO_CLI,
   createControlSidecarServer,
-  parsePrintersOutput,
-  parseConfiguredSerials,
+  parsePrinters,
   extractPrinterState,
   extractActiveJob,
   validatePrinterState,

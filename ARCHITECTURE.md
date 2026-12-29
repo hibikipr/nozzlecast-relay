@@ -857,21 +857,41 @@ reasoning as every other real-device-only path in this document.
 
 ## Optional printer control bridge (`src/printerControl.js`, `control-sidecar/`)
 
-On current Bambu firmware with Authorization Control enabled, unsigned local MQTT writes from
-Bambuddy fail unless Developer LAN mode is turned on (which disconnects Bambu Cloud / Bambu Handy).
-When `CONTROL_BRIDGE_URL` and `CONTROL_BRIDGE_SECRET` are configured (all-or-none), the relay
-exposes:
+**Experimental and unofficial.** On current Bambu firmware with Authorization Control enabled,
+unsigned local MQTT writes from Bambuddy fail unless Developer LAN mode is turned on (which
+disconnects Bambu Cloud / Bambu Handy). When `CONTROL_BRIDGE_URL` and `CONTROL_BRIDGE_SECRET` are
+configured (all-or-none), the relay exposes:
 
 - `GET /control/status` — calls the bridge's `GET /printers` (cached briefly for 30s), matches
   returned serial numbers against Bambuddy's printer list, and reports `{ enabled, reachable, actions, printers }`.
   Unreachable bridges fail closed to `{ enabled: true, reachable: false, actions: [], printers: [] }`.
 - `POST /control/:printerID/:action` (`pause | resume | stop`) — resolves `:printerID` (normalized
   name or serial) via Bambuddy to its `serial_number`, forwards `POST /printers/:serial/:action`
-  to the sidecar, and preserves `400`/`404`/`409`/`502`/`504` status codes.
+  to the sidecar, and preserves `400`/`404`/`409`/`502`/`504` status codes. Authentication runs
+  before the rate limiter, so unauthenticated traffic cannot use up the limit.
 
-Because Bambu Lab only distributes `libbambu_networking.so` for Linux `x86_64`, the optional
-`control-sidecar/` runs separately on an `x86_64` host (e.g. Tower alongside Bambuddy's slicer
-sidecars) while `nozzlecast-relay` remains on an ARM Raspberry Pi.
+The sidecar wraps [bambu-headless](https://github.com/danielyaa5/bambu-headless) (AGPL v3, not
+affiliated with Bambu Lab), which loads Bambu's own `libbambu_networking.so` and replays the
+signed task-control commands Bambu Studio sends. Decisions worth knowing:
+
+- **Separate x86-64 host.** Bambu ships the plugin only for Linux x86-64, so the sidecar is its own
+  container; the relay (which may run on ARM) only speaks HTTP to it. The image holds no Bambu
+  binaries or credentials: Studio's extracted files, the plugin and the signed-in Studio config
+  (`BambuStudio.conf`, `BambuNetworkEngine.conf`) are mounts.
+- **Each printer needs its own LAN address.** bambu-headless does not discover addresses, so the
+  sidecar's `PRINTERS=SERIAL=HOST,...` is both the allow-list and the address book. A printer not
+  listed is `404`, and a malformed entry stops the sidecar from starting.
+- **Pinned to a commit.** The image fetches `BAMBU_HEADLESS_REF` as a full 40-character SHA and
+  refuses anything else. A branch would pull in whatever an outside repository pushed next, beside
+  a Bambu login. Bumping it is a deliberate change after re-reading that project's diff.
+- **Unconfirmed is not failed.** bambu-headless sends each control once and confirms it from
+  telemetry. A timeout or an unconfirmed result after dispatch is reported as "may have been
+  applied; check the printer" and is never retried. Timeouts nest: sidecar status 60s + control
+  100s (the CLI's own limit is 95s) inside the relay's 170s.
+- **Start is not supported**, only pause, resume and stop.
+- **Not validated here.** bambu-headless's docs report physical pause, resume and cancel on a P1S
+  (firmware 01.10.00.00, Studio 02.08.02.61, plugin 02.08.02.54). Nothing in this repo has been run
+  against a real printer; the apps keep the controls hidden until that is proven.
 
 ## Known limitations / open items
 

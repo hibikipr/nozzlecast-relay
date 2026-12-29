@@ -2,7 +2,7 @@ const { normalizedID } = require('./parsing');
 
 const SUPPORTED_CONTROL_ACTIONS = ['pause', 'resume', 'stop'];
 const PRESERVED_BRIDGE_STATUSES = new Set([400, 404, 409, 502, 504]);
-const DEFAULT_CONTROL_TIMEOUT_MS = 45000;
+const DEFAULT_CONTROL_TIMEOUT_MS = 170000;
 const DEFAULT_STATUS_CACHE_TTL_MS = 30000;
 
 class PrinterNotFoundError extends Error {

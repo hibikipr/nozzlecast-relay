@@ -48,9 +48,9 @@ your [Bambuddy](https://github.com/karliky/bambuddy) server for printer state tr
 | `LIVE_ACTIVITY_CHANNELS` | No | `false` | `true` enables iOS 18+ APNs broadcast channels for Live Activities (requires Broadcast capability on the App ID) |
 | `PRINTER_ACCESS_CODES` | No | — | Comma-separated `<serial or name>:<LAN access code>` pairs so the relay can extract plate renders over FTPS (port 990) when Bambuddy has none |
 | `COVER_API_KEY` | No | — | Read-only secondary secret accepted by `GET /cover/:printerID` and `GET /cover/archive/:archiveId` (for dashboards/displays) |
-| `CONTROL_BRIDGE_URL` | Optional† | — | Base URL of an optional [`control-sidecar/`](control-sidecar/) instance (e.g. `http://tower.local:3004`) |
+| `CONTROL_BRIDGE_URL` | Optional† | — | Base URL of an optional [`control-sidecar/`](control-sidecar/) instance (e.g. `http://bridge-host.local:3004`) |
 | `CONTROL_BRIDGE_SECRET` | Optional† | — | Shared bearer secret (`CONTROL_BRIDGE_SECRET`) for the control sidecar |
-| `CONTROL_BRIDGE_TIMEOUT_MS` | No | `45000` | Per-command timeout (ms) when forwarding to the control sidecar |
+| `CONTROL_BRIDGE_TIMEOUT_MS` | No | `170000` | Per-command timeout (ms) when forwarding to the control sidecar. Must exceed the sidecar's status plus control timeouts (60 s + 100 s by default) |
 | `DATA_DIR` | No | `/data` | Directory holding JSON token/alert stores, alert photos, and cover caches |
 | `PORT` | No | `3000` | HTTP listen port |
 

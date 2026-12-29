@@ -91,7 +91,7 @@ test('control bridge settings are optional and normalized', () => {
   const defaults = loadConfig(FULL_ENV);
   assert.equal(defaults.controlBridgeUrl, null);
   assert.equal(defaults.controlBridgeSecret, null);
-  assert.equal(defaults.controlBridgeTimeoutMs, 45000);
+  assert.equal(defaults.controlBridgeTimeoutMs, 170000);
 
   const configured = loadConfig({
     ...FULL_ENV,

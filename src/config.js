@@ -88,7 +88,7 @@ function loadConfig(env = process.env) {
     // while keeping printers in Bambu Cloud mode (no Developer LAN mode required).
     controlBridgeUrl,
     controlBridgeSecret: hasControlSecret ? env.CONTROL_BRIDGE_SECRET : null,
-    controlBridgeTimeoutMs: Number(env.CONTROL_BRIDGE_TIMEOUT_MS) || 45000,
+    controlBridgeTimeoutMs: Number(env.CONTROL_BRIDGE_TIMEOUT_MS) || 170000,
     dataDir: env.DATA_DIR || '/data',
   };
 }

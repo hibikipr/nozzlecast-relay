@@ -28,7 +28,7 @@ services:
       # Optional x86_64 printer control bridge sidecar (see control-sidecar/)
       CONTROL_BRIDGE_URL: "${CONTROL_BRIDGE_URL:-}"
       CONTROL_BRIDGE_SECRET: "${CONTROL_BRIDGE_SECRET:-}"
-      CONTROL_BRIDGE_TIMEOUT_MS: "${CONTROL_BRIDGE_TIMEOUT_MS:-45000}"
+      CONTROL_BRIDGE_TIMEOUT_MS: "${CONTROL_BRIDGE_TIMEOUT_MS:-170000}"
     volumes:
       - ./data:/data
       # Remove these two mounts when running without Apple APNs keys
