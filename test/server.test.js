@@ -561,3 +561,16 @@ test('GET /control/status and POST /control/:printerID/:action validate and forw
   nextError = new ControlBridgeError(502, 'Control bridge unreachable');
   assert.equal((await auth(request(app).post('/control/vich2c/resume'))).status, 502);
 });
+
+test('unauthenticated POST /control requests do not use up the rate limit of authenticated ones', async () => {
+  const controlService = {
+    findPrinter: async () => ({}),
+    sendCommand: async (printerID, action) => ({ ok: true, action, printer: printerID }),
+  };
+  const app = createServer({ tokenStore: await freshStore(), authSecret: 'secret123', controlService });
+  for (let i = 0; i < 70; i += 1) {
+    assert.equal((await request(app).post('/control/vich2c/pause')).status, 401);
+  }
+  const ok = await request(app).post('/control/vich2c/pause').set('Authorization', 'Bearer secret123');
+  assert.equal(ok.status, 200);
+});

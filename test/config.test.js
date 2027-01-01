@@ -91,7 +91,7 @@ test('control bridge settings are optional and normalized', () => {
   const defaults = loadConfig(FULL_ENV);
   assert.equal(defaults.controlBridgeUrl, null);
   assert.equal(defaults.controlBridgeSecret, null);
-  assert.equal(defaults.controlBridgeTimeoutMs, 45000);
+  assert.equal(defaults.controlBridgeTimeoutMs, 52000);
 
   const configured = loadConfig({
     ...FULL_ENV,
@@ -102,6 +102,15 @@ test('control bridge settings are optional and normalized', () => {
   assert.equal(configured.controlBridgeUrl, 'http://tower.local:3004');
   assert.equal(configured.controlBridgeSecret, 'bridge-secret');
   assert.equal(configured.controlBridgeTimeoutMs, 60000);
+});
+
+test('CONTROL_BRIDGE_ACTIONS defaults to none and rejects unknown actions', () => {
+  assert.deepEqual(loadConfig(FULL_ENV).controlBridgeActions, []);
+  assert.deepEqual(
+    loadConfig({ ...FULL_ENV, CONTROL_BRIDGE_ACTIONS: ' Pause, stop,pause ' }).controlBridgeActions,
+    ['pause', 'stop'],
+  );
+  assert.throws(() => loadConfig({ ...FULL_ENV, CONTROL_BRIDGE_ACTIONS: 'pause,start' }), /unsupported action\(s\): start/);
 });
 
 test('loadConfig refuses partial or invalid control bridge settings', () => {

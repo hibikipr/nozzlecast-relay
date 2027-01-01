@@ -770,6 +770,7 @@ async function main() {
       bridgeUrl: config.controlBridgeUrl,
       bridgeSecret: config.controlBridgeSecret,
       timeoutMs: config.controlBridgeTimeoutMs,
+      advertisedActions: config.controlBridgeActions,
     })
     : null;
   if (controlService) {

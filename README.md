@@ -48,9 +48,10 @@ your [Bambuddy](https://github.com/karliky/bambuddy) server for printer state tr
 | `LIVE_ACTIVITY_CHANNELS` | No | `false` | `true` enables iOS 18+ APNs broadcast channels for Live Activities (requires Broadcast capability on the App ID) |
 | `PRINTER_ACCESS_CODES` | No | — | Comma-separated `<serial or name>:<LAN access code>` pairs so the relay can extract plate renders over FTPS (port 990) when Bambuddy has none |
 | `COVER_API_KEY` | No | — | Read-only secondary secret accepted by `GET /cover/:printerID` and `GET /cover/archive/:archiveId` (for dashboards/displays) |
-| `CONTROL_BRIDGE_URL` | Optional† | — | Base URL of an optional [`control-sidecar/`](control-sidecar/) instance (e.g. `http://tower.local:3004`) |
+| `CONTROL_BRIDGE_URL` | Optional† | — | Base URL of an optional [`control-sidecar/`](control-sidecar/) instance (e.g. `http://bridge-host.local:3004`) |
 | `CONTROL_BRIDGE_SECRET` | Optional† | — | Shared bearer secret (`CONTROL_BRIDGE_SECRET`) for the control sidecar |
-| `CONTROL_BRIDGE_TIMEOUT_MS` | No | `45000` | Per-command timeout (ms) when forwarding to the control sidecar |
+| `CONTROL_BRIDGE_ACTIONS` | No | none | Comma list of `pause`, `resume`, `stop` that `GET /control/status` advertises. The apps show a control as soon as it is listed, so leave it empty until a real print has proven the bridge. `POST /control/...` works either way, for `curl` testing |
+| `CONTROL_BRIDGE_TIMEOUT_MS` | No | `52000` | Per-command timeout (ms) when forwarding to the control sidecar. Keep it above the sidecar's status plus control timeouts (15 s + 35 s) and below the 55 s the apps wait |
 | `DATA_DIR` | No | `/data` | Directory holding JSON token/alert stores, alert photos, and cover caches |
 | `PORT` | No | `3000` | HTTP listen port |
 

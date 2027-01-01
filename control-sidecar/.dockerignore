@@ -1,0 +1,9 @@
+test
+config
+cache
+vendor-linux
+.env
+.env.*
+docker-compose.yml
+data
+README.md

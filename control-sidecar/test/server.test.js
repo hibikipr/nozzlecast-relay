@@ -4,13 +4,21 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   createControlSidecarServer,
-  parsePrintersOutput,
-  parseConfiguredSerials,
+  parsePrinters,
   validatePrinterState,
+  extractActiveJob,
+  extractPrinterState,
 } = require('../server');
 
+const SERIAL = '01P00A391200123';
+const AUTH = { Authorization: 'Bearer bridge-secret' };
+
 async function startServer(options) {
-  const server = createControlSidecarServer(options);
+  const server = createControlSidecarServer({
+    authSecret: 'bridge-secret',
+    printers: parsePrinters(`${SERIAL}=192.168.1.50,0948CA541200999=printer-two.lan`),
+    ...options,
+  });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   return {
@@ -19,201 +27,208 @@ async function startServer(options) {
   };
 }
 
-test('parsePrintersOutput handles JSON and line-oriented output', () => {
+const post = (baseUrl, serial, action) => fetch(`${baseUrl}/printers/${serial}/${action}`, { method: 'POST', headers: AUTH });
+
+// The real `bambu.py status --json` snapshot uses `state` and `job` (see its snapshot()).
+const status = (state, job = 'Benchy_Plate1.gcode.3mf') => ({ stdout: JSON.stringify({ state, job, percent: 12 }), stderr: '' });
+
+test('parsePrinters maps each serial to its own LAN address and rejects bad entries', () => {
   assert.deepEqual(
-    parsePrintersOutput(JSON.stringify([{ serial: '01P00A391200123', name: 'Office P1S' }])),
-    [{ serial: '01P00A391200123', name: 'Office P1S' }],
+    [...parsePrinters(` ${SERIAL}=192.168.1.50 , 0948CA541200999=printer-two.lan ,`)],
+    [[SERIAL, '192.168.1.50'], ['0948CA541200999', 'printer-two.lan']],
   );
-  assert.deepEqual(
-    parsePrintersOutput('Saved printers:\n0948CA541200999 name=Studio H2C\n'),
-    [{ serial: '0948CA541200999', name: 'Studio H2C' }],
-  );
-  assert.deepEqual(
-    parseConfiguredSerials('01P00A391200123:Office P1S, 0948CA541200999, bad'),
-    [
-      { serial: '01P00A391200123', name: 'Office P1S' },
-      { serial: '0948CA541200999', name: '0948CA541200999' },
-    ],
-  );
+  assert.equal(parsePrinters('').size, 0);
+  assert.throws(() => parsePrinters(SERIAL), /needs a LAN address/);
+  assert.throws(() => parsePrinters(`${SERIAL}=`), /needs a LAN address/);
+  assert.throws(() => parsePrinters(`${SERIAL}=--help`), /needs a LAN address/);
+  assert.throws(() => parsePrinters(`${SERIAL}=1.2.3.4 --yes`), /needs a LAN address/);
+  assert.throws(() => parsePrinters('bad=192.168.1.50'), /invalid serial/);
+  assert.throws(() => parsePrinters(`${SERIAL}=1.2.3.4,${SERIAL}=1.2.3.5`), /listed twice/);
+});
+
+test('state and job are read from the real status shape and the raw MQTT shape', () => {
+  assert.equal(extractPrinterState({ state: 'running' }), 'RUNNING');
+  assert.equal(extractPrinterState({ gcode_state: 'PAUSE' }), 'PAUSE');
+  assert.equal(extractPrinterState({}), 'UNKNOWN');
+  assert.equal(extractActiveJob({ job: 'a.3mf' }), 'a.3mf');
+  assert.equal(extractActiveJob({ subtask_name: 'b.3mf' }), 'b.3mf');
+  assert.equal(extractActiveJob({}), null);
 });
 
 test('validatePrinterState enforces allowed state per action', () => {
-  assert.equal(validatePrinterState('pause', { gcode_state: 'RUNNING' }).ok, true);
-  assert.equal(validatePrinterState('pause', { gcode_state: 'IDLE' }).ok, false);
-  assert.equal(validatePrinterState('resume', { gcode_state: 'PAUSE' }).ok, true);
-  assert.equal(validatePrinterState('resume', { gcode_state: 'RUNNING' }).ok, false);
-  assert.equal(validatePrinterState('stop', { gcode_state: 'PREPARE' }).ok, true);
-  assert.equal(validatePrinterState('stop', { gcode_state: 'RUNNING' }).ok, true);
-  assert.equal(validatePrinterState('stop', { gcode_state: 'PAUSE' }).ok, true);
-  assert.equal(validatePrinterState('stop', { gcode_state: 'FINISH' }).ok, false);
+  assert.equal(validatePrinterState('pause', { state: 'RUNNING' }).ok, true);
+  assert.equal(validatePrinterState('pause', { state: 'IDLE' }).ok, false);
+  assert.equal(validatePrinterState('resume', { state: 'PAUSE' }).ok, true);
+  assert.equal(validatePrinterState('resume', { state: 'RUNNING' }).ok, false);
+  assert.equal(validatePrinterState('stop', { state: 'PREPARE' }).ok, true);
+  assert.equal(validatePrinterState('stop', { state: 'RUNNING' }).ok, true);
+  assert.equal(validatePrinterState('stop', { state: 'PAUSE' }).ok, true);
+  assert.equal(validatePrinterState('stop', { state: 'FINISH' }).ok, false);
 });
 
-test('GET /health is unauthenticated and GET /printers requires bearer auth', async () => {
+test('the server refuses to start without a printer map', () => {
+  assert.throws(() => createControlSidecarServer({ authSecret: 's', runCli: async () => ({}), printers: new Map() }), /at least one printer/);
+});
+
+test('GET /health is unauthenticated; GET /printers lists configured printers only and runs no CLI', async () => {
   const { baseUrl, close } = await startServer({
-    authSecret: 'bridge-secret',
-    runCli: async (args) => {
-      assert.deepEqual(args, ['printers']);
-      return { stdout: JSON.stringify([{ serial: '01P00A391200123', name: 'Office P1S' }]), stderr: '' };
-    },
+    runCli: async () => { throw new Error('the CLI must not run for /printers'); },
   });
   try {
     const health = await fetch(`${baseUrl}/health`);
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), { ok: true, backend: 'bambu-headless' });
 
-    const unauth = await fetch(`${baseUrl}/printers`);
-    assert.equal(unauth.status, 401);
+    assert.equal((await fetch(`${baseUrl}/printers`)).status, 401);
+    assert.equal((await fetch(`${baseUrl}/printers`, { headers: { Authorization: 'Bearer wrong' } })).status, 401);
 
-    const ok = await fetch(`${baseUrl}/printers`, {
-      headers: { Authorization: 'Bearer bridge-secret' },
-    });
+    const ok = await fetch(`${baseUrl}/printers`, { headers: AUTH });
     assert.equal(ok.status, 200);
     assert.deepEqual(await ok.json(), {
       actions: ['pause', 'resume', 'stop'],
-      printers: [{ serial: '01P00A391200123', name: 'Office P1S' }],
+      printers: [{ serial: SERIAL, name: SERIAL }, { serial: '0948CA541200999', name: '0948CA541200999' }],
     });
   } finally {
     await close();
   }
 });
 
-test('POST /printers/:serial/:action executes pause, resume, and stop (mapped to cancel)', async () => {
+test('pause, resume and stop (cancel) dial the right printer address for each printer', async () => {
   const calls = [];
-  const stateByAction = { pause: 'RUNNING', resume: 'PAUSE', stop: 'RUNNING' };
-  let expectedState = 'RUNNING';
-
+  let current = 'RUNNING';
   const { baseUrl, close } = await startServer({
-    authSecret: 'bridge-secret',
     runCli: async (args) => {
       calls.push(args);
-      if (args[0] === 'status') {
-        return {
-          stdout: `info line\n${JSON.stringify({ gcode_state: expectedState, subtask_name: 'Benchy_Plate1.gcode.3mf' })}`,
-          stderr: '',
-        };
-      }
-      return { stdout: 'ok', stderr: '' };
+      return args[0] === 'status' ? status(current) : { stdout: '{"confirmed":true}', stderr: '' };
     },
   });
-
   try {
-    for (const [action, expectedCli] of [['pause', 'pause'], ['resume', 'resume'], ['stop', 'cancel']]) {
-      calls.length = 0;
-      expectedState = stateByAction[action];
-      const res = await fetch(`${baseUrl}/printers/01P00A391200123/${action}`, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer bridge-secret' },
-      });
-      assert.equal(res.status, 200);
-      assert.deepEqual(await res.json(), { ok: true, serial: '01P00A391200123', action });
-      assert.deepEqual(calls, [
-        ['status', '--serial', '01P00A391200123', '--json'],
-        [expectedCli, '--serial', '01P00A391200123', '--job', 'Benchy_Plate1.gcode.3mf', '--yes'],
-      ]);
+    for (const [serial, host] of [[SERIAL, '192.168.1.50'], ['0948CA541200999', 'printer-two.lan']]) {
+      for (const [action, cli, state] of [['pause', 'pause', 'RUNNING'], ['resume', 'resume', 'PAUSE'], ['stop', 'cancel', 'RUNNING']]) {
+        calls.length = 0;
+        current = state;
+        const res = await post(baseUrl, serial, action);
+        assert.equal(res.status, 200);
+        assert.deepEqual(await res.json(), { ok: true, serial, action });
+        assert.deepEqual(calls, [
+          ['status', `--host=${host}`, `--serial=${serial}`, '--json'],
+          [cli, `--host=${host}`, `--serial=${serial}`, '--job=Benchy_Plate1.gcode.3mf', '--yes', '--json'],
+        ]);
+      }
     }
   } finally {
     await close();
   }
 });
 
-test('POST validates serial/action, state, and rejects concurrent commands per serial', async () => {
-  let releaseStatus;
-  const statusStarted = new Promise((resolve) => {
-    releaseStatus = resolve;
-  });
-  let unblockStatus;
-  const statusGate = new Promise((resolve) => {
-    unblockStatus = resolve;
-  });
-  let mode = 'idle';
-
+test('a job name that looks like an option is passed as a value, never as an option', async () => {
+  const calls = [];
   const { baseUrl, close } = await startServer({
-    authSecret: 'bridge-secret',
     runCli: async (args) => {
-      if (args[0] === 'status' && mode === 'slow') {
-        releaseStatus();
-        await statusGate;
-        return { stdout: JSON.stringify({ gcode_state: 'RUNNING', subtask_name: 'Part.3mf' }), stderr: '' };
-      }
-      if (args[0] === 'status' && mode === 'idle') {
-        return { stdout: JSON.stringify({ gcode_state: 'IDLE', subtask_name: 'Part.3mf' }), stderr: '' };
-      }
-      return { stdout: 'ok', stderr: '' };
+      calls.push(args);
+      return args[0] === 'status' ? status('RUNNING', '--force') : { stdout: '{}', stderr: '' };
     },
   });
-
   try {
-    const badSerial = await fetch(`${baseUrl}/printers/bad/pause`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer bridge-secret' },
-    });
-    assert.equal(badSerial.status, 400);
-
-    const badAction = await fetch(`${baseUrl}/printers/01P00A391200123/home`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer bridge-secret' },
-    });
-    assert.equal(badAction.status, 400);
-
-    const wrongState = await fetch(`${baseUrl}/printers/01P00A391200123/pause`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer bridge-secret' },
-    });
-    assert.equal(wrongState.status, 409);
-
-    mode = 'slow';
-    const firstPromise = fetch(`${baseUrl}/printers/01P00A391200123/pause`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer bridge-secret' },
-    });
-    await statusStarted;
-    const second = await fetch(`${baseUrl}/printers/01P00A391200123/pause`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer bridge-secret' },
-    });
-    assert.equal(second.status, 409);
-    unblockStatus();
-    const first = await firstPromise;
-    assert.equal(first.status, 200);
+    assert.equal((await post(baseUrl, SERIAL, 'pause')).status, 200);
+    assert.ok(calls[1].includes('--job=--force'));
+    assert.ok(!calls[1].includes('--force'));
   } finally {
     await close();
   }
 });
 
-test('POST maps CLI timeouts to 504 and CLI errors to 502', async () => {
-  let failMode = 'timeout';
+test('POST validates serial, action and configuration, and checks state before sending', async () => {
+  const calls = [];
   const { baseUrl, close } = await startServer({
-    authSecret: 'bridge-secret',
+    runCli: async (args) => { calls.push(args); return status('IDLE'); },
+  });
+  try {
+    assert.equal((await post(baseUrl, 'bad', 'pause')).status, 400);
+    assert.equal((await post(baseUrl, SERIAL, 'home')).status, 400);
+    assert.equal((await post(baseUrl, '01P00A999999999', 'pause')).status, 404);
+    assert.equal(calls.length, 0);
+
+    const wrongState = await post(baseUrl, SERIAL, 'pause');
+    assert.equal(wrongState.status, 409);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'status');
+
+    const noAuth = await fetch(`${baseUrl}/printers/${SERIAL}/pause`, { method: 'POST' });
+    assert.equal(noAuth.status, 401);
+  } finally {
+    await close();
+  }
+});
+
+test('a missing job name is refused without sending anything', async () => {
+  const calls = [];
+  const { baseUrl, close } = await startServer({
+    runCli: async (args) => { calls.push(args); return { stdout: JSON.stringify({ state: 'RUNNING' }), stderr: '' }; },
+  });
+  try {
+    assert.equal((await post(baseUrl, SERIAL, 'pause')).status, 409);
+    assert.equal(calls.length, 1);
+  } finally {
+    await close();
+  }
+});
+
+test('commands for one printer are serialized, other printers are not blocked', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let started;
+  const startedPromise = new Promise((resolve) => { started = resolve; });
+  const { baseUrl, close } = await startServer({
     runCli: async (args) => {
-      if (args[0] === 'status') {
-        return { stdout: JSON.stringify({ gcode_state: 'RUNNING', subtask_name: 'Part.3mf' }), stderr: '' };
+      if (args[0] === 'status' && args.includes(`--serial=${SERIAL}`)) {
+        started();
+        await gate;
       }
-      if (failMode === 'timeout') {
-        const err = new Error('timed out');
-        err.killed = true;
-        throw err;
-      }
-      const err = new Error('exit 1');
-      err.stderr = 'MQTT signing failed';
-      throw err;
+      return args[0] === 'status' ? status('RUNNING') : { stdout: '{}', stderr: '' };
     },
   });
-
   try {
-    const timedOut = await fetch(`${baseUrl}/printers/01P00A391200123/pause`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer bridge-secret' },
-    });
-    assert.equal(timedOut.status, 504);
+    const first = post(baseUrl, SERIAL, 'pause');
+    await startedPromise;
+    assert.equal((await post(baseUrl, SERIAL, 'pause')).status, 409);
+    assert.equal((await post(baseUrl, '0948CA541200999', 'pause')).status, 200);
+    release();
+    assert.equal((await first).status, 200);
+  } finally {
+    await close();
+  }
+});
 
-    failMode = 'exit';
-    const failed = await fetch(`${baseUrl}/printers/01P00A391200123/pause`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer bridge-secret' },
-    });
-    assert.equal(failed.status, 502);
-    const body = await failed.json();
-    assert.match(body.error, /MQTT signing failed/);
+test('timeouts and failures say whether the command may already have been applied', async () => {
+  let mode;
+  const { baseUrl, close } = await startServer({
+    runCli: async (args) => {
+      if (args[0] === 'status') {
+        if (mode === 'status-timeout') { const e = new Error('t'); e.killed = true; throw e; }
+        return status('RUNNING');
+      }
+      if (mode === 'control-timeout') { const e = new Error('t'); e.killed = true; throw e; }
+      const e = new Error('exit 2');
+      e.stderr = 'ERROR: Control outcome is uncertain or rejected.';
+      throw e;
+    },
+  });
+  try {
+    mode = 'status-timeout';
+    let res = await post(baseUrl, SERIAL, 'pause');
+    assert.equal(res.status, 504);
+    assert.match((await res.json()).error, /reading printer status/);
+
+    mode = 'control-timeout';
+    res = await post(baseUrl, SERIAL, 'pause');
+    assert.equal(res.status, 504);
+    assert.match((await res.json()).error, /may have been applied/);
+
+    mode = 'unconfirmed';
+    res = await post(baseUrl, SERIAL, 'pause');
+    assert.equal(res.status, 502);
+    assert.match((await res.json()).error, /did not confirm.*check the printer before retrying/);
   } finally {
     await close();
   }

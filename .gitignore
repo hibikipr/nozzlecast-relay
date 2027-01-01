@@ -5,3 +5,9 @@ data/
 docker-compose.yml
 .worktrees/
 .DS_Store
+
+# control-sidecar: private Studio session, plugin and receipts must never be committed
+control-sidecar/config/
+control-sidecar/cache/
+control-sidecar/vendor-linux/
+control-sidecar/.env

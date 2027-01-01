@@ -1,9 +1,8 @@
-# Optional Bambu Cloud-compatible printer control sidecar for Tower (Linux x86_64).
-# Sits on port 3004 to avoid Bambuddy (3000/3002), bambu-studio-api (3001), and orca-slicer-api (3003).
+# EXPERIMENTAL, UNOFFICIAL optional printer-control sidecar (linux/amd64 host).
+# Needs your own Bambu Studio files, networking plugin and signed-in Studio config: see README.md.
 #
-# Usage:
-#   cp .env.example .env
-#   # Fill in CONTROL_BRIDGE_SECRET and seed ./data/bambu-studio (see README.md)
+#   cp .env.example .env     # set CONTROL_BRIDGE_SECRET, PRINTERS, CONTROL_SIDECAR_BIND, BAMBU_UID/GID
+#   cp docker-compose.example.yml docker-compose.yml
 #   docker compose up -d --build
 
 services:
@@ -12,26 +11,37 @@ services:
       context: .
       args:
         BAMBU_HEADLESS_REPO: ${BAMBU_HEADLESS_REPO:-https://github.com/danielyaa5/bambu-headless.git}
-        BAMBU_HEADLESS_REF: ${BAMBU_HEADLESS_REF:-main}
+        # A full commit SHA, never a branch. Leave unset to use the Dockerfile's tested default.
+        BAMBU_HEADLESS_REF: ${BAMBU_HEADLESS_REF:-f2395f6a5c889f7b5eaf90fe819aa1dc13c6aec7}
+    image: nozzlecast-control-sidecar:local
     container_name: bambu-control-sidecar
     platform: linux/amd64
     restart: unless-stopped
-    ports:
-      - "${CONTROL_SIDECAR_PORT:-3004}:3004"
+    # bambu-headless was validated with host networking (MQTT 8883 and FTPS 990 straight to the
+    # printer). Because that exposes every port the server binds, the server listens only on
+    # CONTROL_SIDECAR_BIND: set it to this host's LAN address (not 0.0.0.0) so the relay can reach it.
+    network_mode: host
+    user: "${BAMBU_UID:-1000}:${BAMBU_GID:-1000}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     volumes:
-      # Mount your seeded Bambu Studio config & downloaded plugins directory
-      # (must contain plugins/libbambu_networking.so and BambuStudio.conf with access codes).
-      - ${BAMBU_STUDIO_CONFIG_DIR:-./data/bambu-studio}:/root/.config/BambuStudio
+      # Your Studio session and the plugin: BambuStudio.conf, BambuNetworkEngine.conf, plugins/.
+      - ${BAMBU_CONFIG_DIR:-${BAMBU_STUDIO_CONFIG_DIR:-./config}}:/config
+      # Control receipts and locks.
+      - ${BAMBU_CACHE_DIR:-./cache}:/cache
+      # Bambu Studio's AppImage extracted with --appimage-extract (supplies certificates).
+      - ${BAMBU_STUDIO_ROOT:-./vendor-linux/squashfs-root}:/opt/bambu-studio:ro
     environment:
-      NODE_ENV: production
-      PORT: "3004"
+      PORT: "${CONTROL_SIDECAR_PORT:-3004}"
+      LISTEN_HOST: "${CONTROL_SIDECAR_BIND:-127.0.0.1}"
       CONTROL_BRIDGE_SECRET: "${CONTROL_BRIDGE_SECRET}"
-      CONTROL_COMMAND_TIMEOUT_MS: "${CONTROL_COMMAND_TIMEOUT_MS:-45000}"
-      PRINTER_SERIALS: "${PRINTER_SERIALS:-}"
-      BAMBU_HEADLESS_BIN: "${BAMBU_HEADLESS_BIN:-python3}"
-      BAMBU_HEADLESS_ARGS: "${BAMBU_HEADLESS_ARGS:-/opt/bambu-headless/bambu.py}"
+      PRINTERS: "${PRINTERS}"
+      CONTROL_COMMAND_TIMEOUT_MS: "${CONTROL_COMMAND_TIMEOUT_MS:-35000}"
+      CONTROL_STATUS_TIMEOUT_MS: "${CONTROL_STATUS_TIMEOUT_MS:-15000}"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3004/health"]
+      test: ["CMD", "node", "-e", "fetch('http://${CONTROL_SIDECAR_BIND:-127.0.0.1}:${CONTROL_SIDECAR_PORT:-3004}/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       start_period: 10s

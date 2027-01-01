@@ -100,7 +100,7 @@ function createServer({
     res.status(200).json({ active: Boolean(alertForwarder?.isActive()), pushes: Boolean(alertForwarder?.pushesEnabled()) });
   });
 
-  // Whether the optional printer-control bridge (e.g. Tower running bambu-control-sidecar) is
+  // Whether the optional printer-control bridge (control-sidecar/) is
   // configured and reachable, plus the actions and printers it supports.
   app.get('/control/status', requireAuth(authSecret), handleAsync('/control/status', async (req, res) => {
     if (!controlService) {
@@ -111,7 +111,7 @@ function createServer({
 
   // Forwards pause, resume, or stop to the configured control bridge so Bambu Cloud / Handy
   // stay active without Developer LAN mode.
-  app.post('/control/:printerID/:action', controlRateLimiter, requireAuth(authSecret), handleAsync('/control', async (req, res) => {
+  app.post('/control/:printerID/:action', requireAuth(authSecret), controlRateLimiter, handleAsync('/control', async (req, res) => {
     const action = String(req.params.action || '').toLowerCase();
     if (!SUPPORTED_CONTROL_ACTIONS.includes(action)) {
       return res.status(400).json({ error: 'unsupported action: require pause, resume, or stop' });
