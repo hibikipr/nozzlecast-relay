@@ -6,7 +6,7 @@ const { CoverUnavailableError } = require('./printerCover');
 const { renderCover, parseRenderOptions, InvalidRenderOptions } = require('./coverRender');
 const { isValidEndpoint } = require('./unifiedPushStore');
 const { isValidP256dh, isValidAuthSecret } = require('./webPushCrypto');
-const { SUPPORTED_CONTROL_ACTIONS, PrinterNotFoundError, ControlBridgeError } = require('./printerControl');
+const { JOB_CONTROL_ACTIONS, PrinterNotFoundError, ControlBridgeError } = require('./printerControl');
 
 // Constant-time comparison, so response timing can't be used to guess the secret byte by byte.
 // timingSafeEqual needs equal-length inputs, so both sides are zero-padded to the longer one and
@@ -109,11 +109,47 @@ function createServer({
     res.status(200).json(await controlService.status());
   }));
 
+  // Starts an async print job on the configured control bridge (Tower downloads the 3MF directly
+  // from Bambuddy and runs bambu-headless in the background so long uploads never time out).
+  app.post('/control/:printerID/print', controlRateLimiter, requireAuth(authSecret), handleAsync('/control/print', async (req, res) => {
+    if (!controlService) {
+      return res.status(503).json({ error: 'printer control is not set up on this relay' });
+    }
+    try {
+      const result = await controlService.startPrint(req.params.printerID, req.body);
+      return res.status(202).json(result);
+    } catch (error) {
+      if (error instanceof PrinterNotFoundError) {
+        return res.status(404).json({ error: error.message });
+      }
+      if (error instanceof ControlBridgeError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      throw error;
+    }
+  }));
+
+  // Polls an async print job created by POST /control/:printerID/print.
+  app.get('/control/jobs/:jobId', requireAuth(authSecret), handleAsync('/control/jobs', async (req, res) => {
+    if (!controlService) {
+      return res.status(503).json({ error: 'printer control is not set up on this relay' });
+    }
+    try {
+      const job = await controlService.getPrintJob(req.params.jobId);
+      return res.status(200).json(job);
+    } catch (error) {
+      if (error instanceof ControlBridgeError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      throw error;
+    }
+  }));
+
   // Forwards pause, resume, or stop to the configured control bridge so Bambu Cloud / Handy
   // stay active without Developer LAN mode.
   app.post('/control/:printerID/:action', controlRateLimiter, requireAuth(authSecret), handleAsync('/control', async (req, res) => {
     const action = String(req.params.action || '').toLowerCase();
-    if (!SUPPORTED_CONTROL_ACTIONS.includes(action)) {
+    if (!JOB_CONTROL_ACTIONS.includes(action)) {
       return res.status(400).json({ error: 'unsupported action: require pause, resume, or stop' });
     }
     if (!controlService) {

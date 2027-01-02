@@ -561,3 +561,28 @@ test('GET /control/status and POST /control/:printerID/:action validate and forw
   nextError = new ControlBridgeError(502, 'Control bridge unreachable');
   assert.equal((await auth(request(app).post('/control/vich2c/resume'))).status, 502);
 });
+
+test('POST /control/:printerID/print and GET /control/jobs/:jobId route async print jobs', async () => {
+  let seenPrint = null;
+  const controlService = {
+    status: async () => ({ enabled: true, reachable: true, actions: [], printers: [] }),
+    sendCommand: async () => ({ ok: true }),
+    startPrint: async (printerID, body) => {
+      seenPrint = { printerID, body };
+      return { ok: true, jobId: 'job-abcdef12', printer: 'Sam P1S', state: 'running', stage: 'downloading' };
+    },
+    getPrintJob: async (jobId) => ({ jobId, state: 'succeeded', stage: 'completed', error: null }),
+  };
+  const app = createServer({ tokenStore: await freshStore(), authSecret: 'secret123', controlService });
+  const auth = (req) => req.set('Authorization', 'Bearer secret123');
+
+  assert.equal((await request(app).post('/control/samp1s/print').send({ source: 'archive', id: 585, amsMapping: [0] })).status, 401);
+  const start = await auth(request(app).post('/control/samp1s/print').send({ source: 'archive', id: 585, amsMapping: [0] }));
+  assert.equal(start.status, 202);
+  assert.equal(start.body.jobId, 'job-abcdef12');
+  assert.deepEqual(seenPrint, { printerID: 'samp1s', body: { source: 'archive', id: 585, amsMapping: [0] } });
+
+  const job = await auth(request(app).get('/control/jobs/job-abcdef12'));
+  assert.equal(job.status, 200);
+  assert.equal(job.body.state, 'succeeded');
+});

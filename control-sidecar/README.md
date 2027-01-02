@@ -42,7 +42,22 @@ Why a separate container? Bambu Lab only ships `libbambu_networking.so` for `x86
 | Method & Path | Auth | Purpose |
 |---|---|---|
 | `GET /health` | None | Liveness probe (`{ "ok": true, "backend": "bambu-headless" }`) |
-| `GET /printers` | `Bearer CONTROL_BRIDGE_SECRET` | Lists supported `actions` and controllable printer `{ serial, name }` entries |
+| `GET /printers` | `Bearer CONTROL_BRIDGE_SECRET` | Lists union `actions` and controllable printer `{ serial, name, actions }` entries |
 | `POST /printers/:serial/:action` | `Bearer CONTROL_BRIDGE_SECRET` | Executes `pause`, `resume`, or `stop` (mapped to CLI `cancel`) after checking live state and active job name |
+| `POST /printers/:serial/print` | `Bearer CONTROL_BRIDGE_SECRET` | Starts an async background print job (`202 Accepted` + `{ jobId }`) by downloading the `.gcode.3mf` from Bambuddy, running `inspect` + `status`, and dispatching `bambu.py print` (requires `PRINT_SERIALS`, `BAMBUDDY_URL`, and `BAMBUDDY_API_KEY`) |
+| `GET /jobs/:jobId` | `Bearer CONTROL_BRIDGE_SECRET` | Returns `{ jobId, serial, state, stage, error }` for an async print job (`downloading` → `inspecting` → `checking` → `printing` → `completed`) |
 
 All CLI invocations use `child_process.execFile` with explicit argument arrays (no shell), enforce a per-serial in-flight lock (`409`), and validate the printer state and active job name before dispatching.
+
+### Enabling Print Start (P1S / H2D)
+
+`bambu-headless` `0.3.0` supports **P1S** and **H2D** sliced `.gcode.3mf` files (not H2C Vortek racks or AMS HT slots). To opt specific serials in:
+
+```env
+PRINT_SERIALS=01P00C591900438
+BAMBUDDY_URL=http://<bambuddy-lan-ip>:8900
+BAMBUDDY_API_KEY=<read-only-api-key>
+PRINT_COMMAND_TIMEOUT_MS=300000
+```
+
+Print jobs require an explicit tray/AMS mapping (never silently defaults to `A2`), rename downloads to a sanitized `.gcode.3mf` filename, auto-detect `--plate` from `bambu.py inspect --json` when omitted, pass `--repeat` (since `bambu-headless` records receipts before sending), never pass `--no-cloud-record`, and always delete temporary `.gcode.3mf` files in `finally`.

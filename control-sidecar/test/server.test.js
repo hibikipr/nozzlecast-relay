@@ -2,11 +2,18 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 const {
   createControlSidecarServer,
   parsePrintersOutput,
   parseConfiguredSerials,
   validatePrinterState,
+  sanitizePrintFilename,
+  formatTrayToken,
+  extractInspectInfo,
+  buildPrintArgs,
 } = require('../server');
 
 async function startServer(options) {
@@ -70,7 +77,7 @@ test('GET /health is unauthenticated and GET /printers requires bearer auth', as
     assert.equal(ok.status, 200);
     assert.deepEqual(await ok.json(), {
       actions: ['pause', 'resume', 'stop'],
-      printers: [{ serial: '01P00A391200123', name: 'Office P1S' }],
+      printers: [{ serial: '01P00A391200123', name: 'Office P1S', actions: ['pause', 'resume', 'stop'] }],
     });
   } finally {
     await close();
@@ -216,5 +223,198 @@ test('POST maps CLI timeouts to 504 and CLI errors to 502', async () => {
     assert.match(body.error, /MQTT signing failed/);
   } finally {
     await close();
+  }
+});
+
+test('print helpers sanitize filenames, format trays, reject AMS HT, and enforce explicit slots', () => {
+  assert.equal(sanitizePrintFilename('Name With Spaces.3mf'), 'Name_With_Spaces.gcode.3mf');
+  assert.equal(sanitizePrintFilename('../weird (v2).gcode.3mf'), 'weird_v2.gcode.3mf');
+  assert.equal(sanitizePrintFilename('!!!.3mf', 'archive-42'), 'archive-42.gcode.3mf');
+
+  assert.equal(formatTrayToken(0), 'A1');
+  assert.equal(formatTrayToken(3), 'A4');
+  assert.equal(formatTrayToken(4), 'B1');
+  assert.equal(formatTrayToken(15), 'D4');
+  assert.equal(formatTrayToken(254), 'ext');
+  assert.equal(formatTrayToken(255), 'ext-r');
+  assert.throws(() => formatTrayToken(128), /AMS HT/);
+  assert.throws(() => formatTrayToken(99), /Unsupported tray/);
+
+  assert.deepEqual(extractInspectInfo({ plates: [{ id: 3 }], filaments: [{}, {}] }), { plate: 3, filamentCount: 2 });
+
+  const singleArgs = buildPrintArgs({
+    serial: '01P00C591900438',
+    filePath: '/tmp/job.gcode.3mf',
+    plate: 2,
+    amsMapping: [0],
+    allowColorMismatch: true,
+    timelapse: true,
+  });
+  assert.deepEqual(singleArgs, [
+    'print', '--serial', '01P00C591900438', '--plate', '2', '--tray', 'A1', '--repeat', '--allow-color-mismatch', '/tmp/job.gcode.3mf',
+  ]);
+  assert.equal(singleArgs.includes('--yes'), false);
+  assert.equal(singleArgs.includes('--no-cloud-record'), false);
+
+  const extArgs = buildPrintArgs({
+    serial: '01P00C591900438',
+    filePath: '/tmp/job.gcode.3mf',
+    plate: 1,
+    amsMapping: [254],
+    timelapse: false,
+  });
+  assert.ok(extArgs.includes('--external'));
+  assert.ok(extArgs.includes('--tray'));
+  assert.ok(extArgs.includes('ext'));
+  assert.ok(extArgs.includes('--no-timelapse'));
+
+  const multiArgs = buildPrintArgs({
+    serial: '01P00C591900438',
+    filePath: '/tmp/job.gcode.3mf',
+    plate: 1,
+    amsMapping: [6, 4, 5, -1],
+  });
+  assert.ok(multiArgs.includes('--ams-map'));
+  assert.ok(multiArgs.includes('B3,B1,B2'));
+
+  assert.throws(() => buildPrintArgs({ serial: '01P00C591900438', filePath: '/tmp/a.gcode.3mf', plate: 1, amsMapping: [] }), /Explicit tray/);
+  assert.throws(() => buildPrintArgs({ serial: '01P00C591900438', filePath: '/tmp/a.gcode.3mf', plate: 1, amsMapping: [0, 0] }), /Duplicate AMS/);
+  assert.throws(() => buildPrintArgs({ serial: '01P00C591900438', filePath: '/tmp/a.gcode.3mf', plate: 1, amsMapping: [-1, 1] }), /explicit tray/);
+});
+
+async function waitForTerminalJob(baseUrl, jobId) {
+  for (let i = 0; i < 50; i += 1) {
+    const res = await fetch(`${baseUrl}/jobs/${jobId}`, {
+      headers: { Authorization: 'Bearer bridge-secret' },
+    });
+    assert.equal(res.status, 200);
+    const job = await res.json();
+    if (job.state !== 'running') return job;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(`Job ${jobId} did not finish in time`);
+}
+
+test('per-printer actions and async print job lifecycle succeed and clean up temp files', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sidecar-print-test-'));
+  const cliCalls = [];
+  let seenFilePath = null;
+  let inspectFail = false;
+  let liveState = 'FINISH';
+
+  const { baseUrl, close } = await startServer({
+    authSecret: 'bridge-secret',
+    tempRootDir: tempRoot,
+    configuredSerials: [
+      { serial: '01P00C591900438', name: 'Sam P1S' },
+      { serial: '31B8AP610800367', name: 'Vic H2C' },
+    ],
+    printSerials: new Set(['01P00C591900438']),
+    bambuddyUrl: 'http://bambuddy.local:8900',
+    bambuddyApiKey: 'bb-key',
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'http://bambuddy.local:8900/api/v1/archives/585/download');
+      assert.equal(init.headers['X-API-Key'], 'bb-key');
+      return new Response(Buffer.from('fake-3mf-bytes'), {
+        status: 200,
+        headers: { 'Content-Disposition': 'attachment; filename="Name With Spaces.3mf"' },
+      });
+    },
+    runCli: async (args) => {
+      cliCalls.push(args);
+      if (args[0] === 'inspect') {
+        seenFilePath = args[args.length - 1];
+        if (inspectFail) {
+          const err = new Error('exit 2');
+          err.code = 2;
+          err.stdout = '';
+          err.stderr = 'The sliced file must target Bambu Lab H2D or P1S.';
+          throw err;
+        }
+        return { stdout: JSON.stringify({ plates: [{ id: 3 }], filaments: [{ id: 1 }] }), stderr: '' };
+      }
+      if (args[0] === 'status') {
+        return { stdout: JSON.stringify({ gcode_state: liveState }), stderr: '' };
+      }
+      return { stdout: 'started', stderr: '' };
+    },
+  });
+
+  try {
+    const printersRes = await fetch(`${baseUrl}/printers`, {
+      headers: { Authorization: 'Bearer bridge-secret' },
+    });
+    assert.equal(printersRes.status, 200);
+    assert.deepEqual(await printersRes.json(), {
+      actions: ['pause', 'resume', 'stop', 'print'],
+      printers: [
+        { serial: '01P00C591900438', name: 'Sam P1S', actions: ['pause', 'resume', 'stop', 'print'] },
+        { serial: '31B8AP610800367', name: 'Vic H2C', actions: ['pause', 'resume', 'stop'] },
+      ],
+    });
+
+    // H2C serial is rejected with 403.
+    const h2cRes = await fetch(`${baseUrl}/printers/31B8AP610800367/print`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer bridge-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'archive', id: 585, amsMapping: [0] }),
+    });
+    assert.equal(h2cRes.status, 403);
+
+    // Invalid tray / AMS HT fails synchronously with 400.
+    const htRes = await fetch(`${baseUrl}/printers/01P00C591900438/print`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer bridge-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'archive', id: 585, amsMapping: [128] }),
+    });
+    assert.equal(htRes.status, 400);
+
+    // Happy path: 202 -> completed with sanitized filename and detected plate 3.
+    const startRes = await fetch(`${baseUrl}/printers/01P00C591900438/print`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer bridge-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'archive', id: 585, amsMapping: [1] }),
+    });
+    assert.equal(startRes.status, 202);
+    const started = await startRes.json();
+    assert.equal(started.state, 'running');
+    const completed = await waitForTerminalJob(baseUrl, started.jobId);
+    assert.equal(completed.state, 'succeeded');
+    assert.equal(completed.stage, 'completed');
+    assert.match(seenFilePath, /Name_With_Spaces\.gcode\.3mf$/);
+    const printCall = cliCalls.find((c) => c[0] === 'print');
+    assert.ok(printCall.includes('--plate') && printCall.includes('3'));
+    assert.ok(printCall.includes('--tray') && printCall.includes('A2'));
+    assert.ok(printCall.includes('--repeat'));
+    assert.deepEqual(await fs.readdir(tempRoot), []);
+
+    // Exit code 2 plain-text error surfaces cleanly.
+    inspectFail = true;
+    const failRes = await fetch(`${baseUrl}/printers/01P00C591900438/print`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer bridge-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'archive', id: 585, amsMapping: [0] }),
+    });
+    assert.equal(failRes.status, 202);
+    const failedJob = await waitForTerminalJob(baseUrl, (await failRes.json()).jobId);
+    assert.equal(failedJob.state, 'failed');
+    assert.match(failedJob.error, /must target Bambu Lab H2D or P1S/);
+
+    // Busy printer is rejected before print runs.
+    inspectFail = false;
+    liveState = 'RUNNING';
+    const busyRes = await fetch(`${baseUrl}/printers/01P00C591900438/print`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer bridge-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'archive', id: 585, amsMapping: [0] }),
+    });
+    assert.equal(busyRes.status, 202);
+    const busyJob = await waitForTerminalJob(baseUrl, (await busyRes.json()).jobId);
+    assert.equal(busyJob.state, 'failed');
+    assert.match(busyJob.error, /Printer is busy/);
+    assert.deepEqual(await fs.readdir(tempRoot), []);
+  } finally {
+    await close();
+    await fs.rm(tempRoot, { recursive: true, force: true });
   }
 });
